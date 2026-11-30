@@ -68,7 +68,7 @@ impl PlayerView {
             SessionEvent::Error { error, .. } => self.problem = Some(player_error(error)),
             SessionEvent::Recovering(failure) => self.problem = Some(recovering(failure)),
             SessionEvent::Terminal(error) => self.problem = Some(terminal(error)),
-            SessionEvent::Closed => {
+            SessionEvent::Closed { .. } => {
                 *self = Self {
                     problem: self.problem.take(),
                     ..Self::default()
@@ -531,7 +531,9 @@ mod tests {
             generation: Generation::new(1),
             error: PlayerError::NotFound,
         });
-        view.apply(SessionEvent::Closed);
+        view.apply(SessionEvent::Closed {
+            generation: Generation::new(1),
+        });
         assert_eq!(view.item, None);
         assert_eq!(view.state, None);
         assert_eq!(

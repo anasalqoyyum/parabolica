@@ -10,12 +10,14 @@
   const PROGRESS_MS = 250;
 
   let generation = 0;
+  // The sequence of the last command applied, so the host can tell which events follow it.
+  let handled = 0;
   let player = null;
   let ready = false;
   let pending = null;
   let progressTimer = null;
 
-  const post = (message) => host.postMessage(Object.assign({ generation }, message));
+  const post = (message) => host.postMessage(Object.assign({ generation, handled }, message));
   const seconds = (value) => (Number.isFinite(value) && value >= 0 ? value : 0);
   const snapshot = () => ({
     position: seconds(player.getCurrentTime()),
@@ -35,6 +37,7 @@
   }
 
   function apply(command) {
+    handled = command.sequence;
     switch (command.command) {
       case "load":
       case "cue": {
@@ -58,6 +61,7 @@
   host.addEventListener("message", (event) => {
     const command = event.data;
     if (!command || typeof command !== "object" || typeof command.command !== "string") return;
+    if (!Number.isSafeInteger(command.sequence) || command.sequence < 0) return;
     const starts = command.command === "load" || command.command === "cue";
     if (!starts && command.generation !== generation) return;
     if (!ready) {

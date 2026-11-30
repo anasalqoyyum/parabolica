@@ -540,10 +540,12 @@ impl Account {
     /// If the credential cannot be removed, nothing else changes and the problem says so. A
     /// failed revocation does not restore the local sign-in.
     ///
-    /// A browser-profile account removes its reference, then clears the profile: the provider
-    /// stops playback, clears cookies and browsing data, waits for the browser to exit and checks
-    /// that a fresh load is signed out. Only then is the account signed out. If clearing fails
-    /// the account stays connected and the problem says so.
+    /// A browser-profile account clears the profile first: the provider stops playback, clears
+    /// cookies and browsing data, waits for the browser to exit and checks that a fresh load is
+    /// signed out. Only then is the reference removed and the account signed out. If clearing
+    /// fails, the account stays connected with its reference saved, so a restart still offers
+    /// Disconnect. If the reference cannot be removed after clearing, the account is expired:
+    /// the session is gone, and Disconnect can be retried.
     pub fn sign_out(&self) -> Versioned<AccountStatus> {
         if let SignInMethod::Profile(profile) = &self.method {
             return self.sign_out_profile(profile.as_ref());
@@ -591,15 +593,19 @@ impl Account {
     fn sign_out_profile(&self, profile: &dyn ProfileSession) -> Versioned<AccountStatus> {
         let mut state = self.state.lock().unwrap();
         state.cancel_attempt(&self.attempts);
+        if let Err(error) = profile.clear() {
+            state.status.problem = Some(AccountProblem::Remove(error));
+            return state.publish(&self.published);
+        }
         if let Err(error) = self.store.delete(self.service) {
             state.status.problem = Some(AccountProblem::Remove(ProviderError::new(
                 self.service,
                 error,
             )));
-            return state.publish(&self.published);
-        }
-        if let Err(error) = profile.clear() {
-            state.status.problem = Some(AccountProblem::Remove(error));
+            if let Some(account) = state.status.connection.account().cloned() {
+                self.session.end();
+                self.expire(&mut state, account);
+            }
             return state.publish(&self.published);
         }
         state.status.problem = None;

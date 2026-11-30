@@ -363,7 +363,9 @@ mod probe {
             SessionEvent::Terminal(error) => {
                 json!({ "event": "terminal", "error": format!("{error:?}") })
             }
-            SessionEvent::Closed => json!({ "event": "closed" }),
+            SessionEvent::Closed { generation } => {
+                json!({ "event": "closed", "generation": generation.get() })
+            }
         }
     }
 

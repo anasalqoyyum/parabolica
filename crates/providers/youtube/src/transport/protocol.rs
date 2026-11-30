@@ -99,32 +99,52 @@ pub enum HostCommand {
     Stop,
 }
 
-impl HostCommand {
+/// A command as the host posts it: the item generation it applies to and its sequence number,
+/// which increases with every command the host posts. The page reports the sequence of the last
+/// command it handled in each message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostMessage {
+    pub generation: Generation,
+    pub sequence: u64,
+    pub command: HostCommand,
+}
+
+impl HostMessage {
     /// The JSON the host posts to the page. The page ignores non-loading commands whose
     /// generation is not its current one.
-    pub fn to_json(&self, generation: Generation) -> String {
-        let generation = generation.get();
-        match self {
-            Self::Load { video, start } => json!({
+    pub fn to_json(&self) -> String {
+        let generation = self.generation.get();
+        let sequence = self.sequence;
+        match &self.command {
+            HostCommand::Load { video, start } => json!({
                 "generation": generation,
+                "sequence": sequence,
                 "command": "load",
                 "videoId": video.as_str(),
                 "startSeconds": start.as_secs_f64(),
             }),
-            Self::Cue { video, start } => json!({
+            HostCommand::Cue { video, start } => json!({
                 "generation": generation,
+                "sequence": sequence,
                 "command": "cue",
                 "videoId": video.as_str(),
                 "startSeconds": start.as_secs_f64(),
             }),
-            Self::Play => json!({ "generation": generation, "command": "play" }),
-            Self::Pause => json!({ "generation": generation, "command": "pause" }),
-            Self::Seek(position) => json!({
+            HostCommand::Play => {
+                json!({ "generation": generation, "sequence": sequence, "command": "play" })
+            }
+            HostCommand::Pause => {
+                json!({ "generation": generation, "sequence": sequence, "command": "pause" })
+            }
+            HostCommand::Seek(position) => json!({
                 "generation": generation,
+                "sequence": sequence,
                 "command": "seek",
                 "seconds": position.as_secs_f64(),
             }),
-            Self::Stop => json!({ "generation": generation, "command": "stop" }),
+            HostCommand::Stop => {
+                json!({ "generation": generation, "sequence": sequence, "command": "stop" })
+            }
         }
         .to_string()
     }
@@ -134,6 +154,8 @@ impl HostCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageMessage {
     pub generation: Generation,
+    /// The sequence of the last command the page handled, or 0 before its first command.
+    pub handled: u64,
     pub event: PageEvent,
 }
 
@@ -171,24 +193,29 @@ pub enum ProtocolError {
 enum RawMessage {
     Ready {
         generation: u64,
+        handled: u64,
     },
     State {
         generation: u64,
+        handled: u64,
         state: RawState,
         position: f64,
         duration: f64,
     },
     Progress {
         generation: u64,
+        handled: u64,
         position: f64,
         duration: f64,
     },
     Error {
         generation: u64,
+        handled: u64,
         code: i64,
     },
     ApiUnavailable {
         generation: u64,
+        handled: u64,
     },
 }
 
@@ -226,15 +253,20 @@ pub fn parse_page_message(json: &str) -> Result<PageMessage, ProtocolError> {
         return Err(ProtocolError::TooLarge(json.len()));
     }
     let raw: RawMessage = serde_json::from_str(json).map_err(|_| ProtocolError::Malformed)?;
-    let (generation, event) = match raw {
-        RawMessage::Ready { generation } => (generation, PageEvent::Ready),
+    let (generation, handled, event) = match raw {
+        RawMessage::Ready {
+            generation,
+            handled,
+        } => (generation, handled, PageEvent::Ready),
         RawMessage::State {
             generation,
+            handled,
             state,
             position,
             duration,
         } => (
             generation,
+            handled,
             PageEvent::State {
                 state: state.into(),
                 position: time(position)?,
@@ -243,22 +275,34 @@ pub fn parse_page_message(json: &str) -> Result<PageMessage, ProtocolError> {
         ),
         RawMessage::Progress {
             generation,
+            handled,
             position,
             duration,
         } => (
             generation,
+            handled,
             PageEvent::Progress {
                 position: time(position)?,
                 duration: time(duration)?,
             },
         ),
-        RawMessage::Error { generation, code } => {
-            (generation, PageEvent::Error(PlayerError::from_code(code)))
-        }
-        RawMessage::ApiUnavailable { generation } => (generation, PageEvent::ApiUnavailable),
+        RawMessage::Error {
+            generation,
+            handled,
+            code,
+        } => (
+            generation,
+            handled,
+            PageEvent::Error(PlayerError::from_code(code)),
+        ),
+        RawMessage::ApiUnavailable {
+            generation,
+            handled,
+        } => (generation, handled, PageEvent::ApiUnavailable),
     };
     Ok(PageMessage {
         generation: Generation::new(generation),
+        handled,
         event,
     })
 }
@@ -317,54 +361,60 @@ mod tests {
 
     #[test]
     fn commands_serialize_to_the_page_protocol() {
-        let generation = Generation::new(7);
-        let load: serde_json::Value = serde_json::from_str(
-            &HostCommand::Load {
+        let json = |command: HostCommand| -> serde_json::Value {
+            let message = HostMessage {
+                generation: Generation::new(7),
+                sequence: 12,
+                command,
+            };
+            serde_json::from_str(&message.to_json()).unwrap()
+        };
+        assert_eq!(
+            json(HostCommand::Load {
                 video: video(),
                 start: Duration::from_millis(1500),
-            }
-            .to_json(generation),
-        )
-        .unwrap();
-        assert_eq!(
-            load,
-            json!({"generation": 7, "command": "load", "videoId": "M7lc1UVf-VE", "startSeconds": 1.5})
+            }),
+            json!({
+                "generation": 7,
+                "sequence": 12,
+                "command": "load",
+                "videoId": "M7lc1UVf-VE",
+                "startSeconds": 1.5
+            })
         );
-
-        let seek: serde_json::Value =
-            serde_json::from_str(&HostCommand::Seek(Duration::from_secs(30)).to_json(generation))
-                .unwrap();
         assert_eq!(
-            seek,
-            json!({"generation": 7, "command": "seek", "seconds": 30.0})
+            json(HostCommand::Seek(Duration::from_secs(30))),
+            json!({"generation": 7, "sequence": 12, "command": "seek", "seconds": 30.0})
         );
-
         for (command, name) in [
             (HostCommand::Play, "play"),
             (HostCommand::Pause, "pause"),
             (HostCommand::Stop, "stop"),
         ] {
-            let value: serde_json::Value =
-                serde_json::from_str(&command.to_json(generation)).unwrap();
-            assert_eq!(value, json!({"generation": 7, "command": name}));
+            assert_eq!(
+                json(command),
+                json!({"generation": 7, "sequence": 12, "command": name})
+            );
         }
     }
 
     #[test]
     fn parses_known_page_events() {
         assert_eq!(
-            parse_page_message(r#"{"generation":0,"event":"ready"}"#),
+            parse_page_message(r#"{"generation":0,"handled":0,"event":"ready"}"#),
             Ok(PageMessage {
                 generation: Generation::new(0),
+                handled: 0,
                 event: PageEvent::Ready
             })
         );
         assert_eq!(
             parse_page_message(
-                r#"{"generation":3,"event":"state","state":"playing","position":1.25,"duration":635.5}"#
+                r#"{"generation":3,"handled":9,"event":"state","state":"playing","position":1.25,"duration":635.5}"#
             ),
             Ok(PageMessage {
                 generation: Generation::new(3),
+                handled: 9,
                 event: PageEvent::State {
                     state: PlayerState::Playing,
                     position: Duration::from_millis(1250),
@@ -373,13 +423,13 @@ mod tests {
             })
         );
         assert_eq!(
-            parse_page_message(r#"{"generation":3,"event":"error","code":153}"#)
+            parse_page_message(r#"{"generation":3,"handled":9,"event":"error","code":153}"#)
                 .unwrap()
                 .event,
             PageEvent::Error(PlayerError::MissingEmbedderIdentity)
         );
         assert_eq!(
-            parse_page_message(r#"{"generation":1,"event":"apiUnavailable"}"#)
+            parse_page_message(r#"{"generation":1,"handled":0,"event":"apiUnavailable"}"#)
                 .unwrap()
                 .event,
             PageEvent::ApiUnavailable
@@ -392,13 +442,15 @@ mod tests {
             "",
             "null",
             "\"ready\"",
-            r#"{"event":"ready"}"#,
-            r#"{"generation":-1,"event":"ready"}"#,
-            r#"{"generation":1,"event":"eval","code":"alert(1)"}"#,
-            r#"{"generation":1,"event":"ready","cookie":"SID=x"}"#,
-            r#"{"generation":1,"event":"state","state":"rewinding","position":0,"duration":0}"#,
-            r#"{"generation":1,"event":"progress","position":"1","duration":0}"#,
-            r#"{"generation":1,"event":"error","code":1.5}"#,
+            r#"{"event":"ready","handled":0}"#,
+            r#"{"generation":1,"event":"ready"}"#,
+            r#"{"generation":-1,"handled":0,"event":"ready"}"#,
+            r#"{"generation":1,"handled":-1,"event":"ready"}"#,
+            r#"{"generation":1,"handled":0,"event":"eval","code":"alert(1)"}"#,
+            r#"{"generation":1,"handled":0,"event":"ready","cookie":"SID=x"}"#,
+            r#"{"generation":1,"handled":0,"event":"state","state":"rewinding","position":0,"duration":0}"#,
+            r#"{"generation":1,"handled":0,"event":"progress","position":"1","duration":0}"#,
+            r#"{"generation":1,"handled":0,"event":"error","code":1.5}"#,
         ] {
             assert_eq!(
                 parse_page_message(message),
@@ -408,19 +460,21 @@ mod tests {
         }
 
         assert_eq!(
-            parse_page_message(r#"{"generation":1,"event":"progress","position":-1,"duration":0}"#),
+            parse_page_message(
+                r#"{"generation":1,"handled":0,"event":"progress","position":-1,"duration":0}"#
+            ),
             Err(ProtocolError::InvalidTime)
         );
         assert_eq!(
             parse_page_message(
-                r#"{"generation":1,"event":"progress","position":1e400,"duration":0}"#
+                r#"{"generation":1,"handled":0,"event":"progress","position":1e400,"duration":0}"#
             ),
             Err(ProtocolError::Malformed),
             "serde_json rejects out-of-range floats"
         );
 
         let padded = format!(
-            r#"{{"generation":1,"event":"ready"}}{}"#,
+            r#"{{"generation":1,"handled":0,"event":"ready"}}{}"#,
             " ".repeat(MAX_PAGE_MESSAGE_BYTES)
         );
         assert_eq!(

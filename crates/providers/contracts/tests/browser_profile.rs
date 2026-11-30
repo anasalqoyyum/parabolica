@@ -379,9 +379,9 @@ fn sign_out_clears_the_profile_before_reporting_signed_out() {
 }
 
 #[test]
-fn a_profile_that_cannot_be_cleared_stays_connected() {
+fn a_profile_that_cannot_be_cleared_stays_connected_and_keeps_its_reference() {
     let profile = Arc::new(FakeProfile::signed_in_as("a"));
-    let (_, account) = account(&profile);
+    let (store, account) = account(&profile);
     account.restore();
     let error = ProviderError::new(
         SERVICE,
@@ -396,18 +396,52 @@ fn a_profile_that_cannot_be_cleared_stays_connected() {
     assert_eq!(status.connection, Connection::Connected(identity("a")));
     assert_eq!(status.problem, Some(AccountProblem::Remove(error)));
     assert!(events.try_recv().is_err());
+    assert_eq!(store.load(SERVICE).unwrap().unwrap().account, identity("a"));
+
+    // An offline restart still knows the account, so Disconnect can be retried.
+    *profile.inspect_failure.lock().unwrap() = Some(unavailable(UnavailableReason::Offline));
+    let restarted = Account::with_profile(SERVICE, store.clone(), profile.clone());
+    let status = restarted.restore().state;
+    assert_eq!(status.connection, Connection::Connected(identity("a")));
+    assert_eq!(status.reachability, Reachability::Offline);
+
+    *profile.clear_failure.lock().unwrap() = None;
+    let status = restarted.sign_out().state;
+    assert_eq!(status.connection, Connection::SignedOut);
+    assert_eq!(profile.session(), None);
+    assert!(!store.contains(SERVICE));
 }
 
 #[test]
-fn a_reference_that_cannot_be_removed_leaves_the_profile_untouched() {
+fn a_reference_that_cannot_be_removed_after_clearing_expires_the_account() {
     let profile = Arc::new(FakeProfile::signed_in_as("a"));
     let (store, account) = account(&profile);
     account.restore();
+    let scope = account.requests();
+    let request = scope.begin();
     store.fail_with(Some(CredentialError::Unavailable));
+    let events = account.subscribe();
+
     let status = account.sign_out().state;
-    assert_eq!(status.connection, Connection::Connected(identity("a")));
-    assert!(matches!(status.problem, Some(AccountProblem::Remove(_))));
-    assert_eq!(profile.clears(), 0);
+    assert_eq!(status.connection, Connection::Expired(identity("a")));
+    assert_eq!(
+        status.problem,
+        Some(AccountProblem::Remove(ProviderError::new(
+            SERVICE,
+            CredentialError::Unavailable
+        )))
+    );
+    assert_eq!(events.try_recv(), Ok(AccountEvent::Expired(identity("a"))));
+    assert_eq!(profile.clears(), 1);
+    assert_eq!(profile.session(), None);
+    assert!(request.is_cancelled(), "the cleared session's requests end");
+
+    store.fail_with(None);
+    assert!(store.contains(SERVICE), "the reference is still saved");
+    let status = account.sign_out().state;
+    assert_eq!(status.connection, Connection::SignedOut);
+    assert_eq!(status.problem, None);
+    assert!(!store.contains(SERVICE));
 }
 
 #[test]

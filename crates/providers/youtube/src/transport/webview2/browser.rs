@@ -29,8 +29,8 @@ use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, IDC_ARROW, IsIconic, LoadCursorW, MINMAXINFO, MsgWaitForMultipleObjects,
-    QS_ALLINPUT, RegisterClassW, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
-    WINDOW_EX_STYLE, WM_CLOSE, WM_GETMINMAXINFO, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    QS_ALLINPUT, RegisterClassW, SW_RESTORE, SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW,
+    ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_GETMINMAXINFO, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, w};
 
@@ -81,6 +81,7 @@ pub(crate) fn spawn_browser_thread(
                 deferred: VecDeque::new(),
                 stopping: false,
                 player: None,
+                last_generation: Generation::default(),
                 events,
             }
             .run();
@@ -100,6 +101,9 @@ struct Worker {
     /// A shutdown is waiting; the running request ends early.
     stopping: bool,
     player: Option<Player>,
+    /// The last generation a closed player started. The next player continues after it, so
+    /// the closed player's late events, including its `Closed`, never match the new items.
+    last_generation: Generation,
     events: Sender<SessionEvent>,
 }
 
@@ -110,6 +114,18 @@ struct Player {
     minimized: bool,
     /// The session reported a terminal error; the next load replaces it.
     failed: bool,
+}
+
+impl Player {
+    /// The session, after restoring a minimized window for a command that can start playback:
+    /// YouTube does not allow playback from a player that is not displayed.
+    fn displayed(&mut self) -> Result<&mut WebView2PlaybackSession, SessionError> {
+        if !self.window.show() {
+            return Err(SessionError::Host);
+        }
+        self.minimized = false;
+        Ok(&mut self.session)
+    }
 }
 
 /// A YouTube Music page and the host events it reports.
@@ -355,22 +371,27 @@ impl Worker {
                 let _ = (item, start);
                 Err(SessionError::UnsupportedItem)
             }
-            PlayerRequest::Load(item, start) => self.open_player()?.load(item, start),
-            PlayerRequest::Cue(item, start) => self.open_player()?.cue(item, start),
+            PlayerRequest::Load(item, start) => self.open_player()?.displayed()?.load(item, start),
+            PlayerRequest::Cue(item, start) => self.open_player()?.session.cue(item, start),
             PlayerRequest::Play => self
                 .current_player()?
+                .displayed()?
                 .play()
                 .map(|()| Generation::default()),
             PlayerRequest::Pause => self
                 .current_player()?
+                .session
                 .pause()
                 .map(|()| Generation::default()),
+            // Seeking a cued video starts it.
             PlayerRequest::Seek(position) => self
                 .current_player()?
+                .displayed()?
                 .seek(position)
                 .map(|()| Generation::default()),
             PlayerRequest::Stop => self
                 .current_player()?
+                .session
                 .stop()
                 .map(|()| Generation::default()),
             PlayerRequest::Close => {
@@ -380,15 +401,12 @@ impl Worker {
         }
     }
 
-    fn current_player(&mut self) -> Result<&mut WebView2PlaybackSession, SessionError> {
-        self.player
-            .as_mut()
-            .map(|player| &mut player.session)
-            .ok_or(SessionError::NoItem)
+    fn current_player(&mut self) -> Result<&mut Player, SessionError> {
+        self.player.as_mut().ok_or(SessionError::NoItem)
     }
 
     /// The player, opened in its own visible window if needed.
-    fn open_player(&mut self) -> Result<&mut WebView2PlaybackSession, SessionError> {
+    fn open_player(&mut self) -> Result<&mut Player, SessionError> {
         if self.player.as_ref().is_some_and(|player| player.failed) {
             self.close_player();
         }
@@ -413,7 +431,8 @@ impl Worker {
                     SessionError::Terminal(TerminalError::RuntimeUnavailable)
                 }
                 _ => SessionError::Host,
-            })?;
+            })?
+            .continuing_after(self.last_generation);
             self.player = Some(Player {
                 window,
                 session,
@@ -426,7 +445,8 @@ impl Worker {
     }
 
     /// Forwards player events and applies the window's state. Minimizing pauses: YouTube does not
-    /// allow playback from a player that is not displayed.
+    /// allow playback from a player that is not displayed. Commands that can start playback
+    /// restore the window first.
     fn service_player(&mut self) {
         let Some(player) = &mut self.player else {
             return;
@@ -458,9 +478,11 @@ impl Worker {
             window, session, ..
         }) = self.player.take()
         {
+            let generation = session.generation();
+            self.last_generation = generation;
             let _ = session.close();
             drop(window);
-            let _ = self.events.send(SessionEvent::Closed);
+            let _ = self.events.send(SessionEvent::Closed { generation });
         }
     }
 }
@@ -603,6 +625,15 @@ impl HostWindow {
         unsafe { IsIconic(self.0).as_bool() }
     }
 
+    /// Restores the window if it is minimized. Returns `false` if it stays minimized.
+    fn show(&self) -> bool {
+        if self.is_minimized() {
+            // SAFETY: restores this thread's window.
+            let _ = unsafe { ShowWindow(self.0, SW_RESTORE) };
+        }
+        !self.is_minimized()
+    }
+
     fn bounds(&self) -> Bounds {
         let mut rect = RECT::default();
         // SAFETY: valid window and out-pointer.
@@ -629,5 +660,24 @@ impl Drop for HostWindow {
     fn drop(&mut self) {
         // SAFETY: destroys the window this thread created.
         let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+
+    use super::*;
+
+    #[test]
+    fn a_minimized_player_window_is_restored_before_playback() {
+        let window = HostWindow::create("", PLAYER_SIZE, false).expect("create a window");
+        assert!(window.show());
+        // SAFETY: minimizes the test's own window without activating it.
+        let _ = unsafe { ShowWindow(window.0, SW_SHOWMINNOACTIVE) };
+        assert!(window.is_minimized());
+
+        assert!(window.show());
+        assert!(!window.is_minimized());
     }
 }

@@ -81,6 +81,7 @@ impl YouTubeMusicBrowser {
             requests: requests.clone(),
             events: player_events,
             item: None,
+            generation: None,
         };
         (Self { requests }, player)
     }
@@ -129,6 +130,9 @@ pub struct RemotePlaybackSession {
     requests: Sender<Request>,
     events: Receiver<SessionEvent>,
     item: Option<ProviderItemRef>,
+    /// The generation of the last item loaded or cued. Events from older generations, such as
+    /// the `Closed` of a player a load replaced, are dropped.
+    generation: Option<Generation>,
 }
 
 impl RemotePlaybackSession {
@@ -155,6 +159,7 @@ impl RemotePlaybackSession {
     ) -> Result<Generation, SessionError> {
         let generation = self.call(request)?;
         self.item = Some(item);
+        self.generation = Some(generation);
         Ok(generation)
     }
 }
@@ -189,11 +194,18 @@ impl ProviderPlaybackSession for RemotePlaybackSession {
     }
 
     fn poll_event(&mut self) -> Option<SessionEvent> {
-        let event = self.events.try_recv().ok()?;
-        if event == SessionEvent::Closed {
-            self.item = None;
+        loop {
+            let event = self.events.try_recv().ok()?;
+            if let (Some(current), Some(generation)) = (self.generation, event.generation())
+                && generation < current
+            {
+                continue;
+            }
+            if matches!(event, SessionEvent::Closed { .. }) {
+                self.item = None;
+            }
+            return Some(event);
         }
-        Some(event)
     }
 }
 
@@ -210,7 +222,120 @@ fn spawn(_: PathBuf, requests: Receiver<Request>, _: Sender<SessionEvent>) {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
+    use parabolica_domain::provider::{ProviderId, ProviderItemId};
+
     use super::*;
+    use crate::playback::{BackendFailure, PlayerState};
+
+    fn item(id: &str) -> ProviderItemRef {
+        ProviderItemRef {
+            provider: ProviderId::YouTubeMusic,
+            item: ProviderItemId(id.to_owned()),
+        }
+    }
+
+    fn playing(generation: Generation) -> SessionEvent {
+        SessionEvent::State {
+            generation,
+            state: PlayerState::Playing,
+            position: Duration::ZERO,
+            duration: Duration::from_secs(60),
+        }
+    }
+
+    /// A player whose browser thread runs `worker` with the request receiver and event sender.
+    fn scripted_player(
+        worker: impl FnOnce(Receiver<Request>, Sender<SessionEvent>) + Send + 'static,
+    ) -> (RemotePlaybackSession, thread::JoinHandle<()>) {
+        let (requests, receiver) = mpsc::channel();
+        let (events, player_events) = mpsc::channel();
+        let worker = thread::spawn(move || worker(receiver, events));
+        let player = RemotePlaybackSession {
+            requests,
+            events: player_events,
+            item: None,
+            generation: None,
+        };
+        (player, worker)
+    }
+
+    fn next_load(requests: &Receiver<Request>) -> Sender<Result<Generation, SessionError>> {
+        match requests.recv() {
+            Ok(Request::Player(PlayerRequest::Load(..), reply)) => reply,
+            other => panic!("expected a load, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_replaced_players_closed_event_leaves_the_new_item_loaded() {
+        let terminal = TerminalError::RecoveryExhausted(BackendFailure::BrowserExited);
+        let (mut player, worker) = scripted_player(move |requests, events| {
+            let reply = next_load(&requests);
+            events.send(playing(Generation::new(1))).unwrap();
+            events.send(SessionEvent::Terminal(terminal)).unwrap();
+            reply.send(Ok(Generation::new(1))).unwrap();
+            // The next load closes the failed player before it opens and loads its replacement.
+            let reply = next_load(&requests);
+            events
+                .send(SessionEvent::Closed {
+                    generation: Generation::new(1),
+                })
+                .unwrap();
+            events.send(playing(Generation::new(2))).unwrap();
+            reply.send(Ok(Generation::new(2))).unwrap();
+        });
+
+        player.load(item("M7lc1UVf-VE"), Duration::ZERO).unwrap();
+        assert_eq!(player.poll_event(), Some(playing(Generation::new(1))));
+        assert_eq!(player.poll_event(), Some(SessionEvent::Terminal(terminal)));
+
+        player.load(item("abc_DEF-123"), Duration::ZERO).unwrap();
+        worker.join().unwrap();
+        assert_eq!(player.poll_event(), Some(playing(Generation::new(2))));
+        assert_eq!(player.poll_event(), None);
+        assert_eq!(player.item(), Some(&item("abc_DEF-123")));
+    }
+
+    #[test]
+    fn closing_the_current_player_unloads_its_item() {
+        let (mut player, worker) = scripted_player(|requests, events| {
+            let reply = next_load(&requests);
+            // The user closes the player window.
+            events
+                .send(SessionEvent::Closed {
+                    generation: Generation::new(3),
+                })
+                .unwrap();
+            reply.send(Ok(Generation::new(3))).unwrap();
+        });
+        player.load(item("M7lc1UVf-VE"), Duration::ZERO).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            player.poll_event(),
+            Some(SessionEvent::Closed {
+                generation: Generation::new(3)
+            })
+        );
+        assert_eq!(player.item(), None);
+    }
+
+    #[test]
+    fn events_from_an_earlier_item_are_dropped() {
+        let (mut player, worker) = scripted_player(|requests, events| {
+            next_load(&requests).send(Ok(Generation::new(1))).unwrap();
+            let reply = next_load(&requests);
+            events.send(playing(Generation::new(1))).unwrap();
+            events.send(SessionEvent::Ready).unwrap();
+            reply.send(Ok(Generation::new(2))).unwrap();
+        });
+        player.load(item("M7lc1UVf-VE"), Duration::ZERO).unwrap();
+        player.load(item("abc_DEF-123"), Duration::ZERO).unwrap();
+        worker.join().unwrap();
+        assert_eq!(player.poll_event(), Some(SessionEvent::Ready));
+        assert_eq!(player.poll_event(), None);
+    }
 
     #[test]
     fn the_profile_lives_under_the_app_data_folder() {

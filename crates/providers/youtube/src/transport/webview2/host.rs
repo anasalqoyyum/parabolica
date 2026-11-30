@@ -30,11 +30,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, HSTRING, Interface as _, PCWSTR, PWSTR};
 
 use super::profile::ProfileDir;
-use crate::playback::Generation;
 use crate::transport::identity::EmbedIdentity;
 use crate::transport::navigation::{HostContent, redacted_location};
 use crate::transport::page_session::SESSION_SCRIPT;
-use crate::transport::protocol::{HostCommand, PageMessage, parse_page_message};
+use crate::transport::protocol::{HostMessage, PageMessage, parse_page_message};
 use crate::transport::recovery::ProcessFailure;
 
 /// The YouTube Player API's minimum embedded size.
@@ -252,9 +251,9 @@ impl PlayerHost {
     }
 
     /// Posts a typed command to the player page.
-    pub fn post(&self, command: &HostCommand, generation: Generation) -> Result<(), HostError> {
+    pub fn post(&self, message: &HostMessage) -> Result<(), HostError> {
         let instance = self.instance.as_ref().ok_or(HostError::Incomplete)?;
-        let json = HSTRING::from(command.to_json(generation));
+        let json = HSTRING::from(message.to_json());
         // SAFETY: `json` outlives the call.
         unsafe { instance.webview.PostWebMessageAsJson(&json) }?;
         Ok(())

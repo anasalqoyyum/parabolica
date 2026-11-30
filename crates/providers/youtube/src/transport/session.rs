@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use parabolica_domain::provider::{ProviderId, ProviderItemRef};
 
-use super::protocol::{HostCommand, PageEvent, PageMessage, VideoId};
+use super::protocol::{HostCommand, HostMessage, PageEvent, PageMessage, VideoId};
 use crate::playback::{Generation, PlayerState, SessionError, SessionEvent, TerminalError};
 
 #[derive(Debug, Clone)]
@@ -21,7 +21,14 @@ pub struct SessionTracker {
     ready: bool,
     state: Option<PlayerState>,
     position: Duration,
+    /// Whether recovery restores the item playing or cued. Native commands set it, and so do
+    /// playing, paused and ended states the page reports after handling the latest of them.
     wants_playing: bool,
+    /// The sequence of the last command posted.
+    sequence: u64,
+    /// The sequence of the last command that set `wants_playing`. A state the page reported
+    /// before handling it is older than that intent and does not change it.
+    intent: u64,
     terminal: Option<TerminalError>,
 }
 
@@ -34,6 +41,15 @@ pub fn video_for(item: &ProviderItemRef) -> Result<VideoId, SessionError> {
 }
 
 impl SessionTracker {
+    /// A tracker whose first item gets the generation after `previous`, so events from a session
+    /// it replaces never match its items.
+    pub fn after(previous: Generation) -> Self {
+        Self {
+            generation: previous,
+            ..Self::default()
+        }
+    }
+
     pub fn item(&self) -> Option<&ProviderItemRef> {
         self.current.as_ref().map(|current| &current.item)
     }
@@ -58,13 +74,22 @@ impl SessionTracker {
         self.terminal
     }
 
-    /// Starts a new generation for `item` and returns the command that loads it.
+    fn stamp(&mut self, command: HostCommand) -> HostMessage {
+        self.sequence += 1;
+        HostMessage {
+            generation: self.generation,
+            sequence: self.sequence,
+            command,
+        }
+    }
+
+    /// Starts a new generation for `item` and returns the message that loads it.
     pub fn begin(
         &mut self,
         item: ProviderItemRef,
         start: Duration,
         play: bool,
-    ) -> Result<(Generation, HostCommand), SessionError> {
+    ) -> Result<HostMessage, SessionError> {
         if let Some(error) = self.terminal {
             return Err(SessionError::Terminal(error));
         }
@@ -82,12 +107,18 @@ impl SessionTracker {
         } else {
             HostCommand::Cue { video, start }
         };
-        Ok((self.generation, command))
+        let message = self.stamp(command);
+        self.intent = message.sequence;
+        Ok(message)
     }
 
-    /// The generation a transport command applies to. `playing` records the caller's intent
-    /// so recovery restores it; `None` leaves it unchanged.
-    pub fn command(&mut self, playing: Option<bool>) -> Result<Generation, SessionError> {
+    /// Stamps a transport command for the current generation. `playing` records the caller's
+    /// intent so recovery restores it; `None` leaves it unchanged.
+    pub fn command(
+        &mut self,
+        command: HostCommand,
+        playing: Option<bool>,
+    ) -> Result<HostMessage, SessionError> {
         if let Some(error) = self.terminal {
             return Err(SessionError::Terminal(error));
         }
@@ -97,10 +128,12 @@ impl SessionTracker {
         if !self.ready {
             return Err(SessionError::NotReady);
         }
+        let message = self.stamp(command);
         if let Some(playing) = playing {
             self.wants_playing = playing;
+            self.intent = message.sequence;
         }
-        Ok(self.generation)
+        Ok(message)
     }
 
     /// The page was reloaded or recreated: it is not ready and has forgotten the item.
@@ -108,17 +141,18 @@ impl SessionTracker {
         self.ready = false;
     }
 
-    /// The command that restores the current item after a page reset, at its last position and
-    /// with the last requested play/pause intent. The generation is unchanged.
-    pub fn restore_command(&self) -> Option<HostCommand> {
+    /// The message that restores the current item after a page reset, at its last position and
+    /// with the current play/pause intent. The generation is unchanged.
+    pub fn restore(&mut self) -> Option<HostMessage> {
         let current = self.current.as_ref()?;
         let video = current.video.clone();
         let start = self.position;
-        Some(if self.wants_playing {
+        let command = if self.wants_playing {
             HostCommand::Load { video, start }
         } else {
             HostCommand::Cue { video, start }
-        })
+        };
+        Some(self.stamp(command))
     }
 
     pub fn fail(&mut self, error: TerminalError) -> SessionEvent {
@@ -149,8 +183,14 @@ impl SessionTracker {
             } => {
                 self.state = Some(state);
                 self.position = position;
-                if state == PlayerState::Ended {
-                    self.wants_playing = false;
+                // States reported after the page handled the latest intent include the user's
+                // own use of the player's controls.
+                if message.handled >= self.intent {
+                    match state {
+                        PlayerState::Playing => self.wants_playing = true,
+                        PlayerState::Paused | PlayerState::Ended => self.wants_playing = false,
+                        PlayerState::Unstarted | PlayerState::Buffering | PlayerState::Cued => {}
+                    }
                 }
                 Some(SessionEvent::State {
                     generation,
@@ -195,8 +235,18 @@ mod tests {
         }
     }
 
-    fn message(generation: Generation, event: PageEvent) -> PageMessage {
-        PageMessage { generation, event }
+    /// A page message sent after the page handled the command with sequence `handled`.
+    fn message(generation: Generation, handled: u64, event: PageEvent) -> PageMessage {
+        PageMessage {
+            generation,
+            handled,
+            event,
+        }
+    }
+
+    /// A page message for the current generation, sent after the page handled every command.
+    fn reply(tracker: &SessionTracker, event: PageEvent) -> PageMessage {
+        message(tracker.generation, tracker.sequence, event)
     }
 
     fn state(state: PlayerState, seconds: u64) -> PageEvent {
@@ -217,10 +267,16 @@ mod tests {
     fn ready_tracker() -> SessionTracker {
         let mut tracker = SessionTracker::default();
         assert_eq!(
-            tracker.accept(message(Generation::default(), PageEvent::Ready)),
+            tracker.accept(message(Generation::default(), 0, PageEvent::Ready)),
             Some(SessionEvent::Ready)
         );
         tracker
+    }
+
+    /// Simulates a renderer crash and returns the command recovery posts.
+    fn recover(tracker: &mut SessionTracker) -> HostCommand {
+        tracker.page_reset();
+        tracker.restore().expect("an item to restore").command
     }
 
     #[test]
@@ -246,26 +302,28 @@ mod tests {
     #[test]
     fn each_item_starts_a_new_generation_and_drops_stale_events() {
         let mut tracker = ready_tracker();
-        let (first, command) = tracker
+        let first = tracker
             .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
             .unwrap();
-        assert!(matches!(command, HostCommand::Load { .. }));
-        let (second, command) = tracker
+        assert!(matches!(first.command, HostCommand::Load { .. }));
+        let second = tracker
             .begin(item("abc_DEF-123"), Duration::from_secs(5), false)
             .unwrap();
-        assert!(matches!(command, HostCommand::Cue { .. }));
-        assert!(second > first);
+        assert!(matches!(second.command, HostCommand::Cue { .. }));
+        assert!(second.generation > first.generation);
+        assert!(second.sequence > first.sequence);
 
+        let (first, second) = (first.generation, second.generation);
         assert_eq!(
-            tracker.accept(message(first, state(PlayerState::Playing, 3))),
+            tracker.accept(message(first, 9, state(PlayerState::Playing, 3))),
             None
         );
-        assert_eq!(tracker.accept(message(first, progress(4))), None);
+        assert_eq!(tracker.accept(message(first, 9, progress(4))), None);
         assert_eq!(tracker.state(), None);
         assert_eq!(tracker.position(), Duration::from_secs(5));
 
         assert!(matches!(
-            tracker.accept(message(second, state(PlayerState::Cued, 5))),
+            tracker.accept(message(second, 9, state(PlayerState::Cued, 5))),
             Some(SessionEvent::State {
                 state: PlayerState::Cued,
                 ..
@@ -274,83 +332,187 @@ mod tests {
     }
 
     #[test]
-    fn progress_applies_only_while_playing() {
-        let mut tracker = ready_tracker();
-        let (generation, _) = tracker
+    fn a_tracker_after_a_replaced_session_continues_its_generations() {
+        let previous = Generation::new(4);
+        let mut tracker = SessionTracker::after(previous);
+        let message = tracker
             .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
             .unwrap();
-        assert_eq!(tracker.accept(message(generation, progress(1))), None);
+        assert_eq!(message.generation, previous.next());
+    }
 
-        tracker.accept(message(generation, state(PlayerState::Playing, 0)));
+    #[test]
+    fn progress_applies_only_while_playing() {
+        let mut tracker = ready_tracker();
+        tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
+            .unwrap();
+        assert_eq!(tracker.accept(reply(&tracker, progress(1))), None);
+
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 0)));
         assert!(matches!(
-            tracker.accept(message(generation, progress(2))),
+            tracker.accept(reply(&tracker, progress(2))),
             Some(SessionEvent::Progress { .. })
         ));
         assert_eq!(tracker.position(), Duration::from_secs(2));
 
-        tracker.accept(message(generation, state(PlayerState::Paused, 2)));
-        assert_eq!(tracker.accept(message(generation, progress(3))), None);
+        tracker.accept(reply(&tracker, state(PlayerState::Paused, 2)));
+        assert_eq!(tracker.accept(reply(&tracker, progress(3))), None);
         assert_eq!(tracker.position(), Duration::from_secs(2));
     }
 
     #[test]
     fn commands_need_an_item_and_a_ready_page() {
         let mut tracker = SessionTracker::default();
-        assert_eq!(tracker.command(None), Err(SessionError::NoItem));
-        let (generation, _) = tracker
+        assert_eq!(
+            tracker.command(HostCommand::Play, None),
+            Err(SessionError::NoItem)
+        );
+        let loaded = tracker
             .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
             .unwrap();
-        assert_eq!(tracker.command(None), Err(SessionError::NotReady));
-        tracker.accept(message(Generation::default(), PageEvent::Ready));
-        assert_eq!(tracker.command(Some(false)), Ok(generation));
+        assert_eq!(
+            tracker.command(HostCommand::Play, None),
+            Err(SessionError::NotReady)
+        );
+        tracker.accept(message(Generation::default(), 0, PageEvent::Ready));
+        let pause = tracker.command(HostCommand::Pause, Some(false)).unwrap();
+        assert_eq!(pause.generation, loaded.generation);
+        assert_eq!(pause.sequence, loaded.sequence + 1);
     }
 
     #[test]
     fn restores_the_item_at_its_last_position_and_intent_after_a_reset() {
         let mut tracker = ready_tracker();
-        let (generation, _) = tracker
+        let generation = tracker
             .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
-            .unwrap();
-        tracker.accept(message(generation, state(PlayerState::Playing, 0)));
-        tracker.accept(message(generation, progress(12)));
+            .unwrap()
+            .generation;
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 0)));
+        tracker.accept(reply(&tracker, progress(12)));
 
         tracker.page_reset();
-        assert_eq!(tracker.command(None), Err(SessionError::NotReady));
         assert_eq!(
-            tracker.restore_command(),
-            Some(HostCommand::Load {
+            tracker.command(HostCommand::Play, None),
+            Err(SessionError::NotReady)
+        );
+        let restore = tracker.restore().unwrap();
+        assert_eq!(
+            restore.command,
+            HostCommand::Load {
                 video: VideoId::parse("M7lc1UVf-VE").unwrap(),
                 start: Duration::from_secs(12)
-            })
+            }
         );
+        assert_eq!(restore.generation, generation);
 
-        tracker.accept(message(Generation::default(), PageEvent::Ready));
-        tracker.command(Some(false)).unwrap();
-        assert!(matches!(
-            tracker.restore_command(),
-            Some(HostCommand::Cue { .. })
-        ));
+        tracker.accept(message(Generation::default(), 0, PageEvent::Ready));
+        tracker.command(HostCommand::Pause, Some(false)).unwrap();
+        assert!(matches!(recover(&mut tracker), HostCommand::Cue { .. }));
         assert_eq!(tracker.generation(), generation);
+    }
+
+    #[test]
+    fn pausing_inside_the_player_keeps_recovery_paused() {
+        let mut tracker = ready_tracker();
+        tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
+            .unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 0)));
+        // The user pauses with YouTube's own controls; no native command was sent.
+        tracker.accept(reply(&tracker, state(PlayerState::Paused, 30)));
+
+        assert_eq!(
+            recover(&mut tracker),
+            HostCommand::Cue {
+                video: VideoId::parse("M7lc1UVf-VE").unwrap(),
+                start: Duration::from_secs(30)
+            }
+        );
+    }
+
+    #[test]
+    fn playing_inside_the_player_makes_recovery_resume() {
+        let mut tracker = ready_tracker();
+        tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, false)
+            .unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Cued, 0)));
+        // The user starts the cued video with YouTube's own controls.
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 0)));
+        assert!(matches!(recover(&mut tracker), HostCommand::Load { .. }));
+
+        // The same holds after a native pause the user then overrides inside the player.
+        tracker.accept(message(Generation::default(), 0, PageEvent::Ready));
+        tracker.command(HostCommand::Pause, Some(false)).unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Paused, 4)));
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 4)));
+        assert!(matches!(recover(&mut tracker), HostCommand::Load { .. }));
+    }
+
+    #[test]
+    fn a_state_sent_before_a_newer_native_command_keeps_that_command_s_intent() {
+        let mut tracker = ready_tracker();
+        let loaded = tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
+            .unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 0)));
+
+        // The page reports a pause made inside the player while a native Play is in flight.
+        tracker.command(HostCommand::Play, Some(true)).unwrap();
+        let stale = tracker.accept(message(
+            loaded.generation,
+            loaded.sequence,
+            state(PlayerState::Paused, 5),
+        ));
+        assert!(stale.is_some(), "the state is still shown");
+        assert_eq!(tracker.state(), Some(PlayerState::Paused));
+        assert!(matches!(recover(&mut tracker), HostCommand::Load { .. }));
+
+        // And the reverse: a playing state from before a native Pause.
+        tracker.accept(message(Generation::default(), 0, PageEvent::Ready));
+        let before_pause = tracker.sequence;
+        tracker.command(HostCommand::Pause, Some(false)).unwrap();
+        tracker.accept(message(
+            loaded.generation,
+            before_pause,
+            state(PlayerState::Playing, 6),
+        ));
+        assert!(matches!(recover(&mut tracker), HostCommand::Cue { .. }));
+    }
+
+    #[test]
+    fn a_seek_does_not_hide_the_states_that_follow_it() {
+        let mut tracker = ready_tracker();
+        tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, false)
+            .unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Cued, 0)));
+        // Seeking a cued video starts it.
+        tracker
+            .command(HostCommand::Seek(Duration::from_secs(40)), None)
+            .unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 40)));
+        assert!(matches!(recover(&mut tracker), HostCommand::Load { .. }));
     }
 
     #[test]
     fn ended_and_errors_clear_the_play_intent() {
         let mut tracker = ready_tracker();
-        let (generation, _) = tracker
+        tracker
             .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
             .unwrap();
-        tracker.accept(message(generation, state(PlayerState::Ended, 600)));
-        assert!(matches!(
-            tracker.restore_command(),
-            Some(HostCommand::Cue { .. })
-        ));
+        tracker.accept(reply(&tracker, state(PlayerState::Ended, 600)));
+        assert!(matches!(recover(&mut tracker), HostCommand::Cue { .. }));
 
-        let (generation, _) = tracker
+        tracker.accept(message(Generation::default(), 0, PageEvent::Ready));
+        let generation = tracker
             .begin(item("abc_DEF-123"), Duration::ZERO, true)
-            .unwrap();
+            .unwrap()
+            .generation;
         assert_eq!(
-            tracker.accept(message(
-                generation,
+            tracker.accept(reply(
+                &tracker,
                 PageEvent::Error(PlayerError::EmbeddingNotAllowed)
             )),
             Some(SessionEvent::Error {
@@ -358,21 +520,22 @@ mod tests {
                 error: PlayerError::EmbeddingNotAllowed
             })
         );
-        assert!(matches!(
-            tracker.restore_command(),
-            Some(HostCommand::Cue { .. })
-        ));
+        assert!(matches!(recover(&mut tracker), HostCommand::Cue { .. }));
     }
 
     #[test]
     fn a_terminal_error_stops_commands_and_events() {
         let mut tracker = ready_tracker();
-        let (generation, _) = tracker
+        let generation = tracker
             .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
-            .unwrap();
+            .unwrap()
+            .generation;
         let error = TerminalError::RecoveryExhausted(BackendFailure::BrowserExited);
         assert_eq!(tracker.fail(error), SessionEvent::Terminal(error));
-        assert_eq!(tracker.command(None), Err(SessionError::Terminal(error)));
+        assert_eq!(
+            tracker.command(HostCommand::Play, None),
+            Err(SessionError::Terminal(error))
+        );
         assert_eq!(
             tracker
                 .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
@@ -380,11 +543,11 @@ mod tests {
             SessionError::Terminal(error)
         );
         assert_eq!(
-            tracker.accept(message(generation, state(PlayerState::Playing, 1))),
+            tracker.accept(message(generation, 9, state(PlayerState::Playing, 1))),
             None
         );
         assert_eq!(
-            tracker.accept(message(Generation::default(), PageEvent::Ready)),
+            tracker.accept(message(Generation::default(), 0, PageEvent::Ready)),
             None
         );
     }

@@ -169,9 +169,26 @@ pub enum SessionEvent {
     /// The backend failed and the session is restoring the player.
     Recovering(BackendFailure),
     Terminal(TerminalError),
-    /// The player was closed, by the user or because its profile is needed for sign-in, a
-    /// session check or disconnect. The item is unloaded; a new load opens the player again.
-    Closed,
+    /// The player was closed, by the user, because its profile is needed for sign-in, a session
+    /// check or disconnect, or because a load replaced a player that stopped. `generation` is the
+    /// last one the closed player started. The item is unloaded; a new load opens the player
+    /// again with later generations.
+    Closed {
+        generation: Generation,
+    },
+}
+
+impl SessionEvent {
+    /// The generation the event belongs to, if it belongs to one.
+    pub fn generation(&self) -> Option<Generation> {
+        match self {
+            Self::State { generation, .. }
+            | Self::Progress { generation, .. }
+            | Self::Error { generation, .. }
+            | Self::Closed { generation } => Some(*generation),
+            Self::Ready | Self::Recovering(_) | Self::Terminal(_) => None,
+        }
+    }
 }
 
 /// Transport control of one provider-owned player.

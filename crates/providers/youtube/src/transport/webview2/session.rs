@@ -49,6 +49,19 @@ impl WebView2PlaybackSession {
         })
     }
 
+    /// Continues the generations of the session this one replaces, so its late events never
+    /// match this session's items. Call it before the first load.
+    #[must_use]
+    pub fn continuing_after(mut self, previous: Generation) -> Self {
+        self.tracker = SessionTracker::after(previous);
+        self
+    }
+
+    /// The generation of the last item loaded or cued.
+    pub fn generation(&self) -> Generation {
+        self.tracker.generation()
+    }
+
     pub fn host(&self) -> &PlayerHost {
         &self.host
     }
@@ -73,18 +86,14 @@ impl WebView2PlaybackSession {
         start: Duration,
         play: bool,
     ) -> Result<Generation, SessionError> {
-        let (generation, command) = self.tracker.begin(item, start, play)?;
-        self.host
-            .post(&command, generation)
-            .map_err(|_| SessionError::Host)?;
-        Ok(generation)
+        let message = self.tracker.begin(item, start, play)?;
+        self.host.post(&message).map_err(|_| SessionError::Host)?;
+        Ok(message.generation)
     }
 
     fn send(&mut self, command: HostCommand, playing: Option<bool>) -> Result<(), SessionError> {
-        let generation = self.tracker.command(playing)?;
-        self.host
-            .post(&command, generation)
-            .map_err(|_| SessionError::Host)
+        let message = self.tracker.command(command, playing)?;
+        self.host.post(&message).map_err(|_| SessionError::Host)
     }
 
     fn handle(&mut self, event: HostEvent) {
@@ -104,11 +113,11 @@ impl WebView2PlaybackSession {
                 if let Some(event) = self.tracker.accept(message) {
                     self.events.push_back(event);
                 }
-                if ready && let Some(command) = self.tracker.restore_command() {
-                    let generation = self.tracker.generation();
-                    if self.host.post(&command, generation).is_err() {
-                        self.recover(BackendFailure::PageExited);
-                    }
+                if ready
+                    && let Some(message) = self.tracker.restore()
+                    && self.host.post(&message).is_err()
+                {
+                    self.recover(BackendFailure::PageExited);
                 }
                 None
             }

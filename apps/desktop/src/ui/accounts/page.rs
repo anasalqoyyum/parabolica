@@ -270,6 +270,16 @@ fn describe(problem: &AccountProblem, kind: SessionKind) -> SharedString {
             ..
         }) => "Sign-in used a different account. Disconnect first to switch accounts.".to_owned(),
         AccountProblem::SignIn(error) => format!("Sign-in failed: {}.", error.kind),
+        AccountProblem::Remove(
+            error @ ProviderError {
+                kind: ProviderErrorKind::Credential(_),
+                ..
+            },
+        ) if kind == SessionKind::BrowserProfile => format!(
+            "The {} profile was cleared, but the saved account could not be removed: {}. \
+             Disconnect again to finish.",
+            error.service, error.kind
+        ),
         AccountProblem::Remove(error) if kind == SessionKind::BrowserProfile => format!(
             "Still connected. The {} profile could not be cleared: {}.",
             error.service, error.kind

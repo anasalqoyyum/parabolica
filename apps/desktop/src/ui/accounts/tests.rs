@@ -326,6 +326,51 @@ fn a_browser_profile_account_connects_and_disconnects_through_its_profile(cx: &m
 }
 
 #[gpui_kit::test]
+fn a_cleared_profile_whose_reference_cannot_be_removed_offers_disconnect_again(
+    cx: &mut TestAppContext,
+) {
+    let store = Arc::new(MemoryCredentialStore::new());
+    store
+        .save(SERVICE, &StoredCredential::reference(identity("a")))
+        .unwrap();
+    let profile = Arc::new(FakeProfile::default());
+    *profile.session.lock().unwrap() = Some(identity("a"));
+    let account = Arc::new(Account::with_profile(
+        SERVICE,
+        store.clone(),
+        profile.clone(),
+    ));
+    let window = open(cx, account);
+    assert_eq!(status(cx, window), "Account a · Connected");
+    store.fail_with(Some(CredentialError::Os {
+        operation: "remove",
+        code: 0x8007_0005,
+    }));
+
+    click(cx, window, DISCONNECT);
+    assert_eq!(status(cx, window), "Account a · Session expired");
+    assert_eq!(*profile.clears.lock().unwrap(), 1);
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(PROBLEM).label(),
+            Some(
+                "The YouTube Music profile was cleared, but the saved account could not be \
+                 removed: the system credential store could not remove the sign-in (error \
+                 0x80070005). Disconnect again to finish."
+            )
+        );
+        assert!(window.try_find(DISCONNECT).is_some());
+    })
+    .unwrap();
+
+    store.fail_with(None);
+    click(cx, window, DISCONNECT);
+    assert_eq!(status(cx, window), "Not connected");
+    assert_eq!(saved(&store), None);
+}
+
+#[gpui_kit::test]
 fn an_offline_profile_check_offers_to_check_again(cx: &mut TestAppContext) {
     let store = Arc::new(MemoryCredentialStore::new());
     store
