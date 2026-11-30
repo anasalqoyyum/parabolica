@@ -824,3 +824,279 @@ fn command_acknowledgements_are_ordered_and_independent_of_current_entry_and_gen
     );
     assert!(acknowledgements[1].1.failure.is_none());
 }
+
+#[test]
+fn replaygain_album_mode_preserves_inter_track_ratio_and_reports_signal_path() {
+    use crate::dsp::replaygain::{GainSourceInput, resolve};
+    use parabolica_domain::gain::{
+        AnalysisSource, Decibels, GainMeasurement, LinearPeak, PeakMethod, PeakProtection,
+        PeakProvenance, PlaybackContext, ReplayGainMode, ReplayGainSettings,
+    };
+    use parabolica_domain::queue::RepeatMode;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    // Write two 48 kHz stereo WAVs with constant sample amplitudes 0.25 (quiet) and 0.50 (loud).
+    let make_const_wav = |name: &str, sample: i16, frames: usize| -> PathBuf {
+        let mut data = Vec::with_capacity(frames * 4);
+        for _ in 0..frames {
+            data.extend_from_slice(&sample.to_le_bytes());
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        let path = dir.path().join(name);
+        std::fs::write(&path, wav).unwrap();
+        path
+    };
+
+    let quiet_path = make_const_wav("quiet.wav", 8_192, 4_800); // 0.25 linear
+    let loud_path = make_const_wav("loud.wav", 16_384, 4_800); // 0.50 linear
+
+    let settings = ReplayGainSettings {
+        mode: ReplayGainMode::Album,
+        source: AnalysisSource::AppLibrary,
+        preamp_with_rg: Decibels::new(6.0).unwrap(),
+        preamp_without_rg: Decibels::ZERO,
+        peak_protection: PeakProtection::PreventClipping,
+        ceiling_dbfs: Decibels::new(-1.0).unwrap(),
+    };
+    let album_m = GainMeasurement {
+        gain: Decibels::new(4.0).unwrap(),
+        peak: LinearPeak::new(0.5),
+        peak_method: PeakMethod::Sample,
+    };
+    // Requested = +10 dB; bound for peak 0.5 at -1 dBFS = -1 - (-6.0206) = +5.0206 dB (~1.7825x).
+    let quiet_rg = resolve(
+        settings,
+        PlaybackContext::OrderedAlbum,
+        GainSourceInput::Available {
+            track: Some(GainMeasurement {
+                gain: Decibels::new(12.0).unwrap(),
+                peak: LinearPeak::new(0.25),
+                peak_method: PeakMethod::Sample,
+            }),
+            album: Some(album_m),
+            track_peak_only: None,
+            album_peak_only: None,
+            peak_provenance: PeakProvenance::Sample,
+        },
+    );
+    let loud_rg = resolve(
+        settings,
+        PlaybackContext::OrderedAlbum,
+        GainSourceInput::Available {
+            track: Some(GainMeasurement {
+                gain: Decibels::new(-2.0).unwrap(),
+                peak: LinearPeak::new(0.5),
+                peak_method: PeakMethod::Sample,
+            }),
+            album: Some(album_m),
+            track_peak_only: None,
+            album_peak_only: None,
+            peak_provenance: PeakProvenance::Sample,
+        },
+    );
+    assert_eq!(quiet_rg.gain, loud_rg.gain);
+    assert!(quiet_rg.gain.limited_by_protection());
+
+    let e1 = QueueEntryId::generate();
+    let e2 = QueueEntryId::generate();
+    let mut gains = HashMap::new();
+    gains.insert(e1, quiet_rg.clone());
+    gains.insert(e2, loud_rg.clone());
+
+    let sequence = crate::transitions::PlaybackSequence::new(
+        vec![
+            (
+                e1,
+                ResolvedSource::local_file(MediaFileId::generate(), quiet_path),
+            ),
+            (
+                e2,
+                ResolvedSource::local_file(MediaFileId::generate(), loud_path),
+            ),
+        ],
+        RepeatMode::Off,
+    )
+    .unwrap()
+    .with_gains(gains);
+
+    let mut harness = Harness::new(48_000);
+    harness
+        .engine
+        .start_sequence(sequence, e1, Duration::ZERO, false)
+        .unwrap();
+
+    let playing = harness.wait_transport(TransportState::Playing);
+    assert_eq!(playing.replaygain.as_ref().unwrap().gain, quiet_rg.gain);
+    let stages = playing.playback.signal_path.as_ref().unwrap();
+    assert_eq!(
+        stages.stage(StageKind::Processing).unwrap().status,
+        StageStatus::Active
+    );
+    assert!(stages.app_changes_samples());
+
+    let ended = harness.wait_transport(TransportState::Stopped);
+    let captured = harness.capture.epoch(ended.playback.generation.get());
+    assert_eq!(captured.len(), 9_600 * 2);
+
+    let expected_quiet = (0.25 * quiet_rg.linear_gain()) as f32;
+    let expected_loud = (0.50 * loud_rg.linear_gain()) as f32;
+    let ceiling = loud_rg.ceiling_linear() as f32;
+    // Check quiet track (first 4800 frames) and loud track (next 4800 frames).
+    assert!(
+        (captured[100] - expected_quiet).abs() < 1e-4,
+        "quiet={}",
+        captured[100]
+    );
+    assert!(
+        (captured[4_800 * 2 + 100] - expected_loud).abs() < 1e-4,
+        "loud={}",
+        captured[4_800 * 2 + 100]
+    );
+    // Inter-track ratio (loud / quiet == 2.0) is preserved and peak stays within ceiling.
+    assert!((captured[4_800 * 2 + 100] / captured[100] - 2.0).abs() < 1e-4);
+    let max_sample = captured.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    assert!(
+        max_sample <= ceiling + 1e-4,
+        "max={max_sample} > ceiling={ceiling}"
+    );
+}
+
+#[test]
+fn explicit_live_replaygain_change_updates_snapshot_and_ramps_audio() {
+    use crate::dsp::replaygain::{GainSourceInput, resolve};
+    use parabolica_domain::gain::{
+        AnalysisSource, Decibels, GainMeasurement, LinearPeak, PeakMethod, PeakProtection,
+        PeakProvenance, PlaybackContext, ReplayGainMode, ReplayGainSettings,
+    };
+    use parabolica_domain::queue::RepeatMode;
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    // 2.0 second 48 kHz constant-amplitude WAV (0.5 linear) so ring buffer (~0.5 s) leaves plenty
+    // of audio to observe the live gain ramp and settled target gain.
+    let frames = 48_000 * 2;
+    let mut data = Vec::with_capacity(frames * 4);
+    for _ in 0..frames {
+        data.extend_from_slice(&16_384i16.to_le_bytes());
+        data.extend_from_slice(&16_384i16.to_le_bytes());
+    }
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    let path = dir.path().join("tone.wav");
+    std::fs::write(&path, wav).unwrap();
+
+    let entry = QueueEntryId::generate();
+    let sequence = crate::transitions::PlaybackSequence::new(
+        vec![(
+            entry,
+            ResolvedSource::local_file(MediaFileId::generate(), path),
+        )],
+        RepeatMode::Off,
+    )
+    .unwrap();
+
+    let mut harness = Harness::new(48_000);
+    harness
+        .engine
+        .start_sequence(sequence, entry, Duration::ZERO, false)
+        .unwrap();
+    let playing = harness.wait_transport(TransportState::Playing);
+    assert!(
+        !playing
+            .playback
+            .signal_path
+            .as_ref()
+            .unwrap()
+            .app_changes_samples()
+    );
+
+    // Explicitly enable Track ReplayGain (-6.0206 dB => 0.5x => output drops from 0.5 to 0.25).
+    let rg = resolve(
+        ReplayGainSettings {
+            mode: ReplayGainMode::Track,
+            source: AnalysisSource::AppLibrary,
+            preamp_with_rg: Decibels::ZERO,
+            preamp_without_rg: Decibels::ZERO,
+            peak_protection: PeakProtection::PreventClipping,
+            ceiling_dbfs: Decibels::ZERO,
+        },
+        PlaybackContext::Mixed,
+        GainSourceInput::Available {
+            track: Some(GainMeasurement {
+                gain: Decibels::new(-6.0206).unwrap(),
+                peak: LinearPeak::new(0.5),
+                peak_method: PeakMethod::Sample,
+            }),
+            album: None,
+            track_peak_only: None,
+            album_peak_only: None,
+            peak_provenance: PeakProvenance::Sample,
+        },
+    );
+    let mut gains = HashMap::new();
+    gains.insert(entry, rg.clone());
+    harness.engine.update_replaygain(gains);
+
+    let updated = harness.wait("replaygain snapshot update", |snapshot| {
+        snapshot
+            .replaygain
+            .as_ref()
+            .is_some_and(|active| active.gain == rg.gain)
+    });
+    assert!(
+        updated
+            .playback
+            .signal_path
+            .as_ref()
+            .unwrap()
+            .app_changes_samples()
+    );
+
+    let ended = harness.wait_transport(TransportState::Stopped);
+    let captured = harness.capture.epoch(ended.playback.generation.get());
+    assert_eq!(captured.len(), frames * 2);
+    // Start was unity (0.5), end settled to -6.02 dB (0.25).
+    assert!((captured[0] - 0.5).abs() < 1e-4, "start={}", captured[0]);
+    let tail = captured[captured.len() - 2];
+    assert!((tail - 0.25).abs() < 1e-3, "tail={tail}");
+    // No abrupt single-frame jump >= 0.05 (proving smooth ramp instead of click).
+    let max_step = captured
+        .iter()
+        .step_by(2)
+        .copied()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_step < 0.01,
+        "abrupt jump {max_step} detected during live gain change"
+    );
+}

@@ -2,7 +2,7 @@
 
 use crate::codec::{blob16, now_ms, signature_from_sql, signature_to_sql};
 use crate::{Storage, StorageError};
-use parabolica_domain::files::FileSignature;
+use parabolica_domain::files::{ContentDigest, FileSignature};
 use parabolica_domain::gain::{
     PeakMethod,
     analysis::{ANALYZER, AlbumAnalysis, TARGET_LUFS, TrackAnalysis},
@@ -443,6 +443,131 @@ impl Storage {
                 album_peak,
                 stale,
             }))
+        })
+    }
+
+    /// Album membership and ordering metadata for one indexed local file, used to resolve
+    /// `ReplayGainMode::Auto` between ordered-album and mixed playback contexts.
+    pub fn file_album_order(
+        &self,
+        file: MediaFileId,
+    ) -> Result<Option<(ReleaseId, u32, u32, usize)>, StorageError> {
+        self.read(move |tx| {
+            let row: Option<(Vec<u8>, u32, u32, i64)> = tx
+                .query_row(
+                    "SELECT s.album_id, s.disc, s.track,
+                            (SELECT count(*) FROM local_songs m WHERE m.album_id = s.album_id)
+                     FROM local_songs s
+                     WHERE s.file_id = ?1",
+                    [file.to_bytes()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let Some((album_bytes, disc, track, count)) = row else {
+                return Ok(None);
+            };
+            let album = ReleaseId::from_bytes(album_bytes.try_into().map_err(|_| invalid())?);
+            Ok(Some((album, disc, track, count.max(0) as usize)))
+        })
+    }
+
+    /// Retarget stored ReplayGain measurements and the indexed file signature after a verified
+    /// metadata-only FLAC write whose compressed audio frames were proven byte-for-byte identical.
+    ///
+    /// Preserves non-stale status only for groups that were already valid before this write; groups
+    /// that were already stale stay stale.
+    pub fn retarget_verified_tag_write(
+        &self,
+        file: MediaFileId,
+        old_full_digest: ContentDigest,
+        new_full_signature: FileSignature,
+        new_sampled_digest: Option<ContentDigest>,
+    ) -> Result<(), StorageError> {
+        let new_sql = signature_to_sql(&new_full_signature)?;
+        let new_digest = new_sql.digest.ok_or(StorageError::invalid(
+            "signature",
+            "A full content digest is required to retarget ReplayGain measurements",
+        ))?;
+        self.write(move |tx| {
+            let mut valid_groups_stmt = tx.prepare(
+                "SELECT g.scan_id, g.ordinal
+                 FROM rg_groups g
+                 JOIN rg_members m ON m.scan_id = g.scan_id AND m.group_ordinal = g.ordinal
+                 WHERE m.file_id = ?1 AND g.stale = 0",
+            )?;
+            let valid_groups: Vec<(Vec<u8>, i64)> = valid_groups_stmt
+                .query_map([file.to_bytes()], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            drop(valid_groups_stmt);
+
+            let mut old_rows_stmt = tx.prepare(
+                "SELECT id, analyzer, peak_method FROM rg_measurements
+                 WHERE file_id = ?1 AND digest = ?2",
+            )?;
+            let old_rows: Vec<(i64, String, String)> = old_rows_stmt
+                .query_map(params![file.to_bytes(), old_full_digest.0], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<Result<_, _>>()?;
+            drop(old_rows_stmt);
+
+            for (old_id, analyzer, peak_method) in old_rows {
+                let existing: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM rg_measurements
+                         WHERE file_id = ?1 AND digest = ?2 AND analyzer = ?3 AND peak_method = ?4",
+                        params![file.to_bytes(), new_digest, analyzer, peak_method],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(existing_id) = existing {
+                    if existing_id != old_id {
+                        tx.execute(
+                            "UPDATE rg_members SET measurement_id = ?2 WHERE measurement_id = ?1",
+                            params![old_id, existing_id],
+                        )?;
+                    }
+                    tx.execute(
+                        "UPDATE rg_measurements SET size_bytes = ?2, modified_unix_nanos = ?3
+                         WHERE id = ?1",
+                        params![existing_id, new_sql.size_bytes, new_sql.modified_unix_nanos],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE rg_measurements
+                         SET digest = ?2, size_bytes = ?3, modified_unix_nanos = ?4
+                         WHERE id = ?1",
+                        params![
+                            old_id,
+                            new_digest,
+                            new_sql.size_bytes,
+                            new_sql.modified_unix_nanos
+                        ],
+                    )?;
+                }
+            }
+
+            if let Some(sampled) = new_sampled_digest {
+                tx.execute(
+                    "UPDATE media_files
+                     SET size_bytes = ?2, modified_unix_nanos = ?3, content_digest = ?4
+                     WHERE id = ?1",
+                    params![
+                        file.to_bytes(),
+                        new_sql.size_bytes,
+                        new_sql.modified_unix_nanos,
+                        sampled.0
+                    ],
+                )?;
+            }
+
+            for (scan_id, ordinal) in valid_groups {
+                tx.execute(
+                    "UPDATE rg_groups SET stale = 0 WHERE scan_id = ?1 AND ordinal = ?2",
+                    params![scan_id, ordinal],
+                )?;
+            }
+            Ok(())
         })
     }
 

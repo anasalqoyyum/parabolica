@@ -12,6 +12,7 @@ use parabolica_audio::engine::{
 use parabolica_audio::transitions::PlaybackSequence;
 use parabolica_domain::control::Generation;
 use parabolica_domain::dispatch::coalesce;
+use parabolica_domain::gain::{ReplayGainMode, ReplayGainSettings};
 use parabolica_domain::ids::{MediaFileId, QueueEntryId};
 use parabolica_domain::playback::{PositionStamp, TransportState};
 use parabolica_domain::queue::{
@@ -27,10 +28,11 @@ use parabolica_storage::session::{
 use parabolica_storage::{Storage, StorageError};
 
 use crate::ui::listening_device::preferences::SavedOutput;
+use crate::ui::replaygain::playback::preferences::SavedReplayGain;
 
 use super::{
     Command, EnqueueMode, HistoryView, PlaylistEntryView, PlaylistView, QueueEntryView,
-    QueueSnapshot, SourceView,
+    QueueSnapshot, SourceView, replaygain,
 };
 
 pub(super) struct Worker {
@@ -240,6 +242,16 @@ impl Worker {
                     ))
                 }
             }
+            match storage.preference::<SavedReplayGain>() {
+                Ok(Some(saved)) => self.view.replaygain_settings = saved.0,
+                Ok(None) => {}
+                Err(error) => {
+                    self.view.replaygain_settings = ReplayGainSettings::default();
+                    self.view.replaygain_settings_error = Some(format!(
+                        "Saved ReplayGain settings could not be read: {error}. ReplayGain is Off."
+                    ));
+                }
+            }
         }
         self.refresh_outputs();
         if self.view.output_settings_error.is_none()
@@ -427,6 +439,34 @@ impl Worker {
                 }
             }
             Command::Volume(volume) => self.engine.set_volume(volume),
+            Command::SetReplayGain(settings) => {
+                if let Some(storage) = &self.storage
+                    && let Err(error) = storage.save_preference(&SavedReplayGain(settings))
+                {
+                    self.view.replaygain_settings_error = Some(format!(
+                        "Can't save ReplayGain settings; settings unchanged: {error}"
+                    ));
+                    return Err(error);
+                }
+                self.view.replaygain_settings = settings;
+                self.view.replaygain_settings_error = None;
+                self.view.replaygain_context =
+                    replaygain::playback_context(self.storage.as_ref(), &self.queue);
+                self.refresh_replaygain_comparison();
+                if let Some(entry) = self.queue.current()
+                    && !self.is_unavailable(entry)
+                {
+                    let (entries, _) = self.resolve_sequence_entries(entry)?;
+                    let gains = replaygain::resolve_sequence_gains(
+                        self.storage.as_ref(),
+                        &entries,
+                        settings,
+                        self.view.replaygain_context,
+                    );
+                    self.engine.update_replaygain(gains);
+                    self.fence(true);
+                }
+            }
             Command::RefreshOutputs => {
                 self.refresh_outputs();
                 self.engine.inspect_output();
@@ -535,6 +575,9 @@ impl Worker {
             Command::Refresh => {
                 self.refresh_library()?;
                 self.refresh_queue_sources()?;
+                self.view.replaygain_context =
+                    replaygain::playback_context(self.storage.as_ref(), &self.queue);
+                self.refresh_replaygain_comparison();
             }
         }
         Ok(())
@@ -592,6 +635,9 @@ impl Worker {
         let Some(entry) = self.queue.current() else {
             self.position = Duration::ZERO;
             self.transport = TransportState::Stopped;
+            self.view.replaygain_context =
+                replaygain::playback_context(self.storage.as_ref(), &self.queue);
+            self.view.replaygain_comparison = None;
             self.stop_engine();
             return Ok(());
         };
@@ -602,10 +648,13 @@ impl Worker {
                 .unavailable
                 .get(&entry)
                 .map(|entry| entry.reason.clone());
+            self.view.replaygain_context =
+                replaygain::playback_context(self.storage.as_ref(), &self.queue);
+            self.refresh_replaygain_comparison();
             self.stop_engine();
             return Ok(());
         }
-        let sequence = self.sequence(entry)?;
+        let (sequence, _) = self.sequence(entry)?;
         self.transport = if paused {
             TransportState::Paused
         } else {
@@ -622,18 +671,30 @@ impl Worker {
     fn sync_sequence(&mut self) -> Result<(), StorageError> {
         self.refresh_queue_sources()?;
         let Some(entry) = self.queue.current() else {
+            self.view.replaygain_context =
+                replaygain::playback_context(self.storage.as_ref(), &self.queue);
+            self.view.replaygain_comparison = None;
             return Ok(());
         };
         if self.engine_current != Some(entry) || self.is_unavailable(entry) {
             return self.select_current(self.paused);
         }
-        let sequence = self.sequence(entry)?;
+        let previous_context = self.view.replaygain_context;
+        let (sequence, gains) = self.sequence(entry)?;
         self.engine.update_sequence(sequence);
+        if self.view.replaygain_settings.mode == ReplayGainMode::Auto
+            && self.view.replaygain_context != previous_context
+        {
+            self.engine.update_replaygain(gains);
+        }
         self.fence(true);
         Ok(())
     }
 
-    fn sequence(&self, selected: QueueEntryId) -> Result<PlaybackSequence, StorageError> {
+    fn resolve_sequence_entries(
+        &self,
+        selected: QueueEntryId,
+    ) -> Result<(Vec<(QueueEntryId, ResolvedSource)>, RepeatMode), StorageError> {
         let mut order = self.queue.effective_order();
         let any_unavailable = order.iter().any(|id| self.is_unavailable(*id));
         let repeat = if any_unavailable {
@@ -681,8 +742,66 @@ impl Worker {
                 Ok((id, resolved))
             })
             .collect::<Result<Vec<_>, StorageError>>()?;
-        PlaybackSequence::new(entries, repeat)
-            .map_err(|error| StorageError::Conflict(error.to_string()))
+        Ok((entries, repeat))
+    }
+
+    fn sequence(
+        &mut self,
+        selected: QueueEntryId,
+    ) -> Result<
+        (
+            PlaybackSequence,
+            HashMap<QueueEntryId, parabolica_domain::gain::ResolvedReplayGain>,
+        ),
+        StorageError,
+    > {
+        let (entries, repeat) = self.resolve_sequence_entries(selected)?;
+        let context = replaygain::playback_context(self.storage.as_ref(), &self.queue);
+        let gains = replaygain::resolve_sequence_gains(
+            self.storage.as_ref(),
+            &entries,
+            self.view.replaygain_settings,
+            context,
+        );
+        self.view.replaygain_context = context;
+        self.refresh_replaygain_comparison();
+        let sequence = PlaybackSequence::new(entries, repeat)
+            .map_err(|error| StorageError::Conflict(error.to_string()))?
+            .with_gains(gains.clone());
+        Ok((sequence, gains))
+    }
+
+    fn refresh_replaygain_comparison(&mut self) {
+        let Some(current) = self.queue.current() else {
+            self.view.replaygain_comparison = None;
+            return;
+        };
+        let Some(entry) = self
+            .queue
+            .entries()
+            .iter()
+            .find(|entry| entry.id == current)
+        else {
+            self.view.replaygain_comparison = None;
+            return;
+        };
+        let PlayableSource::LocalFile(file) = entry.source else {
+            self.view.replaygain_comparison = None;
+            return;
+        };
+        let Some(path) = self
+            .catalog
+            .get(&entry.source)
+            .and_then(|details| details.path.as_deref())
+        else {
+            self.view.replaygain_comparison = None;
+            return;
+        };
+        self.view.replaygain_comparison = Some(replaygain::inspect_sources(
+            self.storage.as_ref(),
+            file,
+            path,
+        ));
     }
 
     fn navigate(&mut self, automatic: bool) -> Result<(), StorageError> {
@@ -1072,6 +1191,7 @@ impl Worker {
                 state.reason.clear();
             }
         }
+        self.refresh_replaygain_comparison();
         self.checkpoint_pending = true;
     }
 
@@ -1217,6 +1337,7 @@ mod event_tests {
             path: None,
             source: None,
             output: None,
+            replaygain: None,
             underruns: 0,
             failure: None,
         }

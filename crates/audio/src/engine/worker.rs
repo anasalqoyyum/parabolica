@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use parabolica_domain::control::{Generation, GenerationCounter, Tagged};
 use parabolica_domain::format::PcmSample;
+use parabolica_domain::gain::ResolvedReplayGain;
+use parabolica_domain::ids::QueueEntryId;
 use parabolica_domain::source::{FrameSpan, ResolvedSource};
 use rtrb::Producer;
 
@@ -17,6 +19,7 @@ use super::render::StreamShared;
 use super::resample::RateConverter;
 use super::{OutputError, PlaybackError};
 use crate::decode::{Decoder, SourceInfo, duration_to_frames};
+use crate::dsp::replaygain::GainProcessor;
 use crate::transitions::PlaybackSequence;
 
 // Repeated tiny entries must not reopen files at the device frame rate.
@@ -30,6 +33,10 @@ pub(crate) enum WorkerCommand {
         sequence: PlaybackSequence,
         index: usize,
         position: Duration,
+    },
+    UpdateGains {
+        generation: Generation,
+        gains: HashMap<QueueEntryId, ResolvedReplayGain>,
     },
     Stop {
         generation: Generation,
@@ -160,9 +167,11 @@ struct Track {
     cache: HashMap<usize, Arc<CachedSource>>,
     cache_samples: usize,
     cache_candidate: Option<Vec<PcmSample>>,
+    gain: GainProcessor,
     converter: Option<RateConverter>,
     channels: usize,
     decoded: Vec<PcmSample>,
+    gained: Vec<PcmSample>,
     converted: Vec<PcmSample>,
     pending: Vec<PcmSample>,
     pending_at: usize,
@@ -226,7 +235,6 @@ impl Worker {
     }
 
     fn handle(&mut self, command: WorkerCommand) {
-        self.track = None;
         match command {
             WorkerCommand::Load {
                 generation,
@@ -234,13 +242,25 @@ impl Worker {
                 index,
                 position,
             } => {
+                self.track = None;
                 if self.flush(generation)
                     && let Err(error) = self.load(generation, sequence, index, position)
                 {
                     self.report(generation, WorkerReport::Failed(error));
                 }
             }
+            WorkerCommand::UpdateGains { generation, gains } => {
+                if let Some(track) = &mut self.track
+                    && track.generation == generation
+                {
+                    track.sequence.set_gains(gains);
+                    let entry = track.sequence.entries[track.index].0;
+                    let resolved = track.sequence.gain_for(entry).cloned();
+                    track.gain.ramp_to(resolved.as_ref());
+                }
+            }
             WorkerCommand::Stop { generation } => {
+                self.track = None;
                 self.flush(generation);
             }
         }
@@ -335,6 +355,9 @@ impl Worker {
             0
         };
         let converter = self.converter(&info)?;
+        let entry_id = sequence.entries[index].0;
+        let channels = usize::from(info.format.channels.get());
+        let gain = GainProcessor::new(channels, info.format.rate.hz(), sequence.gain_for(entry_id));
         self.report(
             generation,
             WorkerReport::Boundary {
@@ -349,12 +372,14 @@ impl Worker {
             sequence,
             index,
             decoder: Input::Decoder(Box::new(decoder)),
+            gain,
             converter,
             cache: HashMap::new(),
             cache_samples: 0,
             cache_candidate: (start == 0).then(Vec::new),
-            channels: usize::from(info.format.channels.get()),
+            channels,
             decoded: Vec::new(),
+            gained: Vec::new(),
             converted: Vec::new(),
             pending: Vec::new(),
             pending_at: 0,
@@ -369,7 +394,34 @@ impl Worker {
         Ok(())
     }
 
-    fn flush_converter(&self, track: &mut Track) {
+    fn push_gained(&self, track: &mut Track, samples: &[PcmSample]) {
+        if samples.is_empty() {
+            return;
+        }
+        track.group_frames += (samples.len() / track.channels) as u64;
+        let block = if let Some(converter) = &mut track.converter {
+            track.converted.clear();
+            converter.process(samples, &mut track.converted);
+            &track.converted
+        } else {
+            samples
+        };
+        map_channels(
+            block,
+            track.channels,
+            self.output_channels,
+            &mut track.pending,
+        );
+    }
+
+    fn flush_gain_and_converter(&self, track: &mut Track) {
+        track.gained.clear();
+        track.gain.flush(&mut track.gained);
+        if !track.gained.is_empty() {
+            let flushed = std::mem::take(&mut track.gained);
+            self.push_gained(track, &flushed);
+            track.gained = flushed;
+        }
         if let Some(converter) = &mut track.converter {
             track.converted.clear();
             converter.finish(&mut track.converted);
@@ -382,14 +434,18 @@ impl Worker {
         }
     }
 
-    fn advance(&self, track: &mut Track) {
+    fn current_end_frame(&self, track: &Track) -> u64 {
         let rate = track.decoder.info().format.rate.hz();
-        let end = track.group_origin
+        track.group_origin
             + ((u128::from(track.group_frames) * u128::from(self.output_rate)
                 + u128::from(rate) / 2)
-                / u128::from(rate)) as u64;
+                / u128::from(rate)) as u64
+    }
+
+    fn advance(&self, track: &mut Track) {
         if track.entry_frames == 0 {
-            self.flush_converter(track);
+            self.flush_gain_and_converter(track);
+            let end = self.current_end_frame(track);
             self.report(
                 track.generation,
                 WorkerReport::Boundary {
@@ -416,7 +472,7 @@ impl Worker {
         }
         let next = track.sequence.next(track.index);
         let Some(index) = next else {
-            self.flush_converter(track);
+            self.flush_gain_and_converter(track);
             track.decoder_done = true;
             return;
         };
@@ -432,7 +488,8 @@ impl Worker {
         let decoder = match opened {
             Ok(decoder) => decoder,
             Err(error) => {
-                self.flush_converter(track);
+                self.flush_gain_and_converter(track);
+                let end = self.current_end_frame(track);
                 self.report(
                     track.generation,
                     WorkerReport::Boundary {
@@ -451,7 +508,8 @@ impl Worker {
             .selection
             .needs_new_stream(&info.format, &self.negotiated)
         {
-            self.flush_converter(track);
+            self.flush_gain_and_converter(track);
+            let end = self.current_end_frame(track);
             self.report(
                 track.generation,
                 WorkerReport::Reconfigure {
@@ -463,8 +521,12 @@ impl Worker {
             track.decoder_done = true;
             return;
         }
-        if !track.decoder.info().continuous_with(&info) {
-            self.flush_converter(track);
+        let next_entry = track.sequence.entries[index].0;
+        let next_gain = track.sequence.gain_for(next_entry).cloned();
+        let next_channels = usize::from(info.format.channels.get());
+        let end = if !track.decoder.info().continuous_with(&info) {
+            self.flush_gain_and_converter(track);
+            let end = self.current_end_frame(track);
             match self.converter(&info) {
                 Ok(converter) => track.converter = converter,
                 Err(error) => {
@@ -481,9 +543,16 @@ impl Worker {
                     return;
                 }
             }
+            track
+                .gain
+                .reconfigure(next_channels, info.format.rate.hz(), next_gain.as_ref());
             track.group_frames = 0;
             track.group_origin = end;
-        }
+            end
+        } else {
+            track.gain.set_track_gain(next_gain.as_ref());
+            self.current_end_frame(track)
+        };
         self.report(
             track.generation,
             WorkerReport::Boundary {
@@ -493,7 +562,7 @@ impl Worker {
                 info: Ok(Box::new(info)),
             },
         );
-        track.channels = usize::from(decoder.info().format.channels.get());
+        track.channels = next_channels;
         track.cache_candidate = matches!(decoder, Input::Decoder(_)).then(Vec::new);
         track.decoder = decoder;
         track.index = index;
@@ -540,29 +609,22 @@ impl Worker {
                                 track.cache_candidate = None;
                             }
                         }
-                        track.group_frames += frames as u64;
                         track.entry_frames += frames as u64;
-                        let block = if let Some(converter) = &mut track.converter {
-                            track.converted.clear();
-                            converter.process(&track.decoded, &mut track.converted);
-                            &track.converted
+                        if track.gain.is_passthrough() {
+                            let decoded = std::mem::take(&mut track.decoded);
+                            self.push_gained(&mut track, &decoded);
+                            track.decoded = decoded;
                         } else {
-                            &track.decoded
-                        };
-                        map_channels(
-                            block,
-                            track.channels,
-                            self.output_channels,
-                            &mut track.pending,
-                        );
+                            track.gained.clear();
+                            track.gain.process(&track.decoded, &mut track.gained);
+                            let gained = std::mem::take(&mut track.gained);
+                            self.push_gained(&mut track, &gained);
+                            track.gained = gained;
+                        }
                     }
                     Err(error) => {
-                        self.flush_converter(&mut track);
-                        let rate = track.decoder.info().format.rate.hz();
-                        let end = track.group_origin
-                            + ((u128::from(track.group_frames) * u128::from(self.output_rate)
-                                + u128::from(rate) / 2)
-                                / u128::from(rate)) as u64;
+                        self.flush_gain_and_converter(&mut track);
+                        let end = self.current_end_frame(&track);
                         self.report(
                             track.generation,
                             WorkerReport::Boundary {

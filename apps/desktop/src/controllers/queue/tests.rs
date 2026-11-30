@@ -825,3 +825,285 @@ fn an_output_retry_records_the_first_start_once_and_loss_recovery_does_not_add_a
     let recovered = wait(&service, |state| state.transport == TransportState::Playing);
     assert_eq!(recovered.history.len(), 1);
 }
+
+#[test]
+fn replaygain_auto_context_source_separation_and_live_updates_work_end_to_end() {
+    use parabolica_audio::engine::EngineEvent;
+    use parabolica_domain::control::CancelToken;
+    use parabolica_domain::gain::{
+        AnalysisSource, Decibels, EffectiveGainMode, GainSourceStatus, PeakMethod, PeakProtection,
+        PlaybackContext, ReplayGainMode, ReplayGainSettings,
+    };
+    use parabolica_replaygain::analyze;
+    use parabolica_storage::replaygain::{ScanMember, ScanMode};
+    use parabolica_tags::write::{self, FileEdit, NoHooks, Preparation};
+
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("album");
+    std::fs::create_dir_all(&library).unwrap();
+    let mut paths = Vec::new();
+    for name in ["loud-44100", "quiet-96000"] {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/replaygain/fixtures")
+            .join(format!("{name}.flac"));
+        let dest = library.join(format!("{name}.flac"));
+        std::fs::copy(source, &dest).unwrap();
+        paths.push(dest);
+    }
+
+    let storage = Storage::open(dir.path().join("app.db")).unwrap();
+    let root_id = parabolica_library::index::add_folder(&storage, &library).unwrap();
+    let root = storage
+        .library_roots()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == root_id)
+        .unwrap();
+    parabolica_library::index::scan(&storage, &root, &CancelToken::new(), |_| {}).unwrap();
+
+    let candidates = storage.scan_candidates().unwrap();
+    assert_eq!(candidates.len(), 2);
+
+    // Publish an App Library album scan.
+    let reviewed = vec![parabolica_storage::replaygain::ReviewedGroup {
+        name: "Test Album".into(),
+        warning: String::new(),
+        albums: vec![(
+            candidates[0].album,
+            candidates.iter().map(|c| c.file).collect(),
+        )],
+        members: candidates
+            .iter()
+            .map(|c| ScanMember {
+                file: c.file,
+                title: c.title.clone(),
+            })
+            .collect(),
+    }];
+    let scan_id = storage
+        .create_scan(reviewed, ScanMode::Album, PeakMethod::Sample)
+        .unwrap();
+    storage
+        .set_scan_state(
+            scan_id,
+            parabolica_storage::replaygain::ScanState::Scanning,
+            None,
+        )
+        .unwrap();
+    let mut analyses = Vec::new();
+    for candidate in &candidates {
+        let mut decoder = parabolica_audio::decode::Decoder::open(&candidate.path).unwrap();
+        let info = decoder.info();
+        let mut analyzer = parabolica_replaygain::analyze::Analyzer::new(
+            info.format.rate.hz(),
+            info.positioned_channel_mask().unwrap(),
+            PeakMethod::Sample,
+        )
+        .unwrap();
+        let mut pcm = Vec::new();
+        while decoder.next_block(&mut pcm).unwrap() > 0 {
+            analyzer.add(&pcm).unwrap();
+            pcm.clear();
+        }
+        let analysis = analyzer.finish().unwrap();
+        let sig = analyze::fingerprint(&candidate.path, || Ok(())).unwrap();
+        let cached = storage
+            .cache_scan_measurement(candidate.file, sig, analysis.clone())
+            .unwrap();
+        storage
+            .record_scan_member(scan_id, candidate.file, Some(cached.id), None, false)
+            .unwrap();
+        analyses.push(analysis);
+    }
+    storage
+        .record_scan_album(scan_id, 0, analyze::album(&analyses))
+        .unwrap();
+    storage.finish_scan(scan_id).unwrap();
+    storage.publish_scan(scan_id).unwrap();
+
+    let (service, events) =
+        QueueService::start(Some(storage.clone()), Box::new(ClockOutput::default()));
+    wait(&service, |state| state.ready);
+
+    // Enqueue the album in disc/track order, then jump to the quiet track whose track gain differs
+    // sharply from the loud-dominated album gain. Default mode is Off (never silently enabled by scan).
+    let sources: Vec<_> = candidates
+        .iter()
+        .map(|c| PlayableSource::LocalFile(c.file))
+        .collect();
+    service.enqueue_sources(sources, EnqueueMode::Now);
+    let playing = wait(&service, |state| {
+        state.transport == TransportState::Playing
+            && state.replaygain_context == PlaybackContext::OrderedAlbum
+    });
+    assert_eq!(playing.replaygain_settings.mode, ReplayGainMode::Off);
+    assert!(matches!(
+        playing.replaygain_comparison.as_ref().map(|c| &c.app),
+        Some(AppSourceSummary::Valid { .. })
+    ));
+    assert!(matches!(
+        playing.replaygain_comparison.as_ref().map(|c| &c.file_tags),
+        Some(FileTagSummary::None)
+    ));
+
+    let quiet_entry = playing
+        .entries
+        .iter()
+        .find(|e| {
+            e.details
+                .path
+                .as_ref()
+                .is_some_and(|p| p.ends_with("quiet-96000.flac"))
+        })
+        .unwrap()
+        .entry
+        .id;
+    let quiet_path = playing
+        .entries
+        .iter()
+        .find(|e| e.entry.id == quiet_entry)
+        .unwrap()
+        .details
+        .path
+        .clone()
+        .unwrap();
+    service.jump(quiet_entry);
+    let playing = wait(&service, |state| {
+        state.current == Some(quiet_entry)
+            && state.transport == TransportState::Playing
+            && state.replaygain_context == PlaybackContext::OrderedAlbum
+    });
+
+    // Refresh alone never enables ReplayGain.
+    service.refresh();
+    let refreshed = wait(&service, |state| state.revision > playing.revision);
+    assert_eq!(refreshed.replaygain_settings.mode, ReplayGainMode::Off);
+
+    // Switch live to Auto + AppLibrary -> OrderedAlbum selects Album gain.
+    let auto_app = ReplayGainSettings {
+        mode: ReplayGainMode::Auto,
+        source: AnalysisSource::AppLibrary,
+        preamp_with_rg: Decibels::ZERO,
+        preamp_without_rg: Decibels::ZERO,
+        peak_protection: PeakProtection::PreventClipping,
+        ceiling_dbfs: Decibels::ZERO,
+    };
+    service.set_replaygain(auto_app);
+
+    let wait_rg =
+        |events: &std::sync::mpsc::Receiver<EngineEvent>,
+         pred: &dyn Fn(&parabolica_domain::gain::ResolvedReplayGain) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(event) = events.recv_timeout(Duration::from_millis(20)) {
+                    let snap = match event {
+                        EngineEvent::Snapshot(s) => Some(s.state),
+                        EngineEvent::Synchronized { snapshot, .. } => Some(*snapshot),
+                        _ => None,
+                    };
+                    if let Some(snap) = snap
+                        && let Some(rg) = snap.replaygain
+                        && pred(&rg)
+                    {
+                        return rg;
+                    }
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for replaygain snapshot"
+                );
+            }
+        };
+
+    let rg_album = wait_rg(&events, &|rg| {
+        rg.effective_mode == EffectiveGainMode::Album
+            && matches!(rg.status, GainSourceStatus::Measured { .. })
+    });
+    assert_eq!(rg_album.context, PlaybackContext::OrderedAlbum);
+
+    // Enable shuffle while playing in Auto mode -> context switches to Mixed and effective mode to Track!
+    service.set_shuffle(Some(42));
+    wait(&service, |state| {
+        state.shuffle_seed == Some(42) && state.replaygain_context == PlaybackContext::Mixed
+    });
+    let rg_mixed = wait_rg(&events, &|rg| {
+        rg.effective_mode == EffectiveGainMode::Track && rg.context == PlaybackContext::Mixed
+    });
+    assert!(matches!(rg_mixed.status, GainSourceStatus::Measured { .. }));
+    assert!(
+        (rg_mixed.gain.applied.get() - rg_album.gain.applied.get()).abs() > 1.0,
+        "track gain {} should differ from album gain {}",
+        rg_mixed.gain.applied.get(),
+        rg_album.gain.applied.get()
+    );
+
+    // Switch source to FileTags -> files have NO tags, so no silent fallback to App Library!
+    service.set_replaygain(ReplayGainSettings {
+        source: AnalysisSource::FileTags,
+        ..auto_app
+    });
+    let rg_missing = wait_rg(&events, &|rg| {
+        rg.source == AnalysisSource::FileTags && rg.status == GainSourceStatus::NotScanned
+    });
+    assert_eq!(rg_missing.gain.applied, Decibels::ZERO);
+
+    // Write distinct REPLAYGAIN_TRACK_GAIN tag externally to the current track while paused ->
+    // FileTags picks it up, and AppLibrary detects the external modification as Stale!
+    service.pause();
+    wait(&service, |state| state.transport == TransportState::Paused);
+    let reviewed = write::fingerprint(&quiet_path).unwrap();
+    let changes = parabolica_replaygain::tag_mapping::track_field_changes(Some(-3.25), 0.5);
+    let temp = dir.path().join("ext.tmp");
+    let backup = dir.path().join("ext.bak");
+    if let Preparation::Ready(prepared) = write::prepare(
+        &quiet_path,
+        &reviewed,
+        FileEdit {
+            fields: &changes,
+            pictures: &[],
+        },
+        &temp,
+        &backup,
+        &NoHooks,
+    )
+    .unwrap()
+    {
+        prepared.commit(&NoHooks).unwrap();
+    }
+    service.set_replaygain(ReplayGainSettings {
+        mode: ReplayGainMode::Track,
+        source: AnalysisSource::FileTags,
+        ..auto_app
+    });
+    let rg_tags = wait_rg(&events, &|rg| {
+        rg.source == AnalysisSource::FileTags
+            && matches!(rg.status, GainSourceStatus::Measured { .. })
+            && (rg.gain.applied.get() + 3.25).abs() < 0.05
+    });
+    assert_eq!(rg_tags.effective_mode, EffectiveGainMode::Track);
+
+    // Switch back to AppLibrary -> external edit must report Stale (never silently use FileTags).
+    service.set_replaygain(ReplayGainSettings {
+        mode: ReplayGainMode::Track,
+        source: AnalysisSource::AppLibrary,
+        ..auto_app
+    });
+    let rg_stale = wait_rg(&events, &|rg| {
+        rg.source == AnalysisSource::AppLibrary
+            && matches!(rg.status, GainSourceStatus::Stale { .. })
+    });
+    assert_eq!(rg_stale.gain.applied, Decibels::ZERO);
+
+    // Album mode on a file with only track tags must report NotScanned (never substitute track gain).
+    service.set_replaygain(ReplayGainSettings {
+        mode: ReplayGainMode::Album,
+        source: AnalysisSource::FileTags,
+        ..auto_app
+    });
+    let rg_no_album = wait_rg(&events, &|rg| {
+        rg.source == AnalysisSource::FileTags
+            && rg.effective_mode == EffectiveGainMode::Album
+            && rg.status == GainSourceStatus::NotScanned
+    });
+    assert_eq!(rg_no_album.gain.applied, Decibels::ZERO);
+}

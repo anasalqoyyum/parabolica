@@ -1,5 +1,8 @@
 //! Deterministic local playback order. Queue identity and shuffle policy belong to the caller.
 
+use std::collections::HashMap;
+
+use parabolica_domain::gain::ResolvedReplayGain;
 use parabolica_domain::ids::QueueEntryId;
 use parabolica_domain::queue::RepeatMode;
 use parabolica_domain::source::ResolvedSource;
@@ -7,6 +10,7 @@ use parabolica_domain::source::ResolvedSource;
 #[derive(Debug, Clone)]
 pub struct PlaybackSequence {
     pub(crate) entries: Vec<(QueueEntryId, ResolvedSource)>,
+    pub(crate) gains: HashMap<QueueEntryId, ResolvedReplayGain>,
     pub(crate) repeat: RepeatMode,
     detached: bool,
 }
@@ -37,9 +41,23 @@ impl PlaybackSequence {
         }
         Ok(Self {
             entries,
+            gains: HashMap::new(),
             repeat,
             detached: false,
         })
+    }
+
+    pub fn with_gains(mut self, gains: HashMap<QueueEntryId, ResolvedReplayGain>) -> Self {
+        self.gains = gains;
+        self
+    }
+
+    pub fn gain_for(&self, entry: QueueEntryId) -> Option<&ResolvedReplayGain> {
+        self.gains.get(&entry)
+    }
+
+    pub(crate) fn set_gains(&mut self, gains: HashMap<QueueEntryId, ResolvedReplayGain>) {
+        self.gains = gains;
     }
 
     pub fn entries(&self) -> &[(QueueEntryId, ResolvedSource)] {

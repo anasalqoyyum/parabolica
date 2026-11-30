@@ -515,6 +515,13 @@ impl Player {
 
     fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
+        let queue_state = self.commands.snapshot();
+        let replaygain_label = crate::ui::replaygain::playback::compact_player_label(
+            queue_state.replaygain_settings,
+            self.snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.replaygain.as_ref()),
+        );
         let output = self.snapshot.as_ref().and_then(|snapshot| {
             let output = snapshot.output.as_ref()?;
             let backend = match output.device.backend {
@@ -540,23 +547,43 @@ impl Player {
             .min_w_0()
             .justify_end()
             .gap_3()
-            .when_some(output, |this, (summary, device)| {
+            .when(output.is_some() || replaygain_label.is_some(), |this| {
                 this.child(
                     v_flex()
-                        .id("output-summary")
-                        .test_support()
-                        .role(Role::Label)
-                        .aria_value(format!("{summary}, {device}"))
                         .min_w_0()
                         .items_end()
-                        .child(div().truncate().text_sm().child(summary))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(device),
-                        ),
+                        .when_some(output, |col, (summary, device)| {
+                            col.child(
+                                v_flex()
+                                    .id("output-summary")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_value(format!("{summary}, {device}"))
+                                    .min_w_0()
+                                    .items_end()
+                                    .child(div().truncate().text_sm().child(summary))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(device),
+                                    ),
+                            )
+                        })
+                        .when_some(replaygain_label, |col, rg| {
+                            col.child(
+                                div()
+                                    .id("player-replaygain")
+                                    .test_support()
+                                    .role(Role::Label)
+                                    .aria_value(rg.clone())
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(rg),
+                            )
+                        }),
                 )
             })
             .child(
