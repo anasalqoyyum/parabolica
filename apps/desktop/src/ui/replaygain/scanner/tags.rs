@@ -1,7 +1,7 @@
 //! Explicit reviewed FLAC ReplayGain tag writes using the shared restart-safe tag-write job
 //! ledger (`Storage::create_tag_write` + `parabolica_tags::job::run`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -31,6 +31,7 @@ pub enum TagWriteTargetStatus {
 #[derive(Debug, Clone)]
 pub struct TagWriteTarget {
     pub file: MediaFileId,
+    pub group_ordinal: usize,
     pub album: Option<ReleaseId>,
     pub title: String,
     pub path: Option<PathBuf>,
@@ -149,7 +150,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
     let include_album = record.mode != ScanMode::Tracks;
     let mut targets = Vec::new();
 
-    for group in &record.groups {
+    for (group_ordinal, group) in record.groups.iter().enumerate() {
         let mut group_targets = Vec::with_capacity(group.members.len());
         let mut group_stale_reason: Option<String> = None;
 
@@ -173,6 +174,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                 }
                 group_targets.push(skipped(
                     member.file,
+                    group_ordinal,
                     album,
                     member.title.clone(),
                     None,
@@ -183,6 +185,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
             if group.stale {
                 group_targets.push(skipped(
                     member.file,
+                    group_ordinal,
                     album,
                     member.title.clone(),
                     None,
@@ -201,6 +204,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                     }
                     group_targets.push(skipped(
                         member.file,
+                        group_ordinal,
                         album,
                         member.title.clone(),
                         None,
@@ -222,6 +226,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                     }
                     group_targets.push(skipped(
                         member.file,
+                        group_ordinal,
                         album,
                         member.title.clone(),
                         Some(path),
@@ -239,6 +244,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                 }
                 group_targets.push(skipped(
                     member.file,
+                    group_ordinal,
                     album,
                     member.title.clone(),
                     Some(path),
@@ -253,6 +259,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                     .unwrap_or_else(|| "Non-FLAC".to_owned());
                 group_targets.push(skipped(
                     member.file,
+                    group_ordinal,
                     album,
                     member.title.clone(),
                     Some(path),
@@ -266,6 +273,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                 Err(error) => {
                     group_targets.push(skipped(
                         member.file,
+                        group_ordinal,
                         album,
                         member.title.clone(),
                         Some(path),
@@ -303,6 +311,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                 } else {
                     group_targets.push(skipped(
                         member.file,
+                        group_ordinal,
                         album,
                         member.title.clone(),
                         Some(path),
@@ -322,6 +331,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
 
             group_targets.push(TagWriteTarget {
                 file: member.file,
+                group_ordinal,
                 album,
                 title: member.title.clone(),
                 path: Some(path),
@@ -430,11 +440,12 @@ pub(super) fn execute(
         }
     }
 
-    let empty_images = HashMap::new();
-    let mut done_count = outcomes_by_file.len();
-
-    for (album, group_targets) in grouped_albums {
-        let writes_album_tags = group_targets.iter().any(|t| {
+    // Before writing any album tags, revalidate every contributor in each affected scan group
+    // (including Unchanged, unsupported-format, and cross-release "Scan as one album" members).
+    let album_groups: HashSet<usize> = grouped_albums
+        .iter()
+        .flat_map(|(_, list)| list.iter())
+        .filter(|t| {
             t.changes.iter().any(|c| {
                 matches!(
                     c.field,
@@ -442,47 +453,131 @@ pub(super) fn execute(
                         | parabolica_domain::tags::TagField::ReplayGainAlbumPeak
                 )
             })
-        });
-        if writes_album_tags {
-            let mut changed_member = None;
-            for target in &group_targets {
-                let Some(path) = &target.path else {
-                    continue;
-                };
-                let Some(reviewed) = &target.reviewed else {
-                    continue;
-                };
-                let ok = write::fingerprint(path)
-                    .is_ok_and(|current| current.content_digest == reviewed.content_digest);
-                if !ok {
-                    changed_member = Some((target.file, target.title.clone()));
-                    break;
+        })
+        .map(|t| t.group_ordinal)
+        .collect();
+    let mut stale_groups: HashMap<usize, (Option<MediaFileId>, String)> = HashMap::new();
+    if !album_groups.is_empty() {
+        let record = storage
+            .scan_history()
+            .ok()
+            .and_then(|history| history.into_iter().find(|r| r.id == scan));
+        match record {
+            Some(record) if record.state == ScanState::Ready => {
+                for &ordinal in &album_groups {
+                    let Some(group) = record.groups.get(ordinal) else {
+                        stale_groups.insert(
+                            ordinal,
+                            (
+                                None,
+                                "Album group no longer exists; rescan before writing album tags"
+                                    .into(),
+                            ),
+                        );
+                        continue;
+                    };
+                    if group.stale {
+                        stale_groups.insert(
+                            ordinal,
+                            (
+                                None,
+                                "Album group is stale; rescan before writing album tags".into(),
+                            ),
+                        );
+                        continue;
+                    }
+                    for member in &group.members {
+                        let Some(measurement) = &member.measurement else {
+                            let _ = storage.invalidate_replaygain_for_file(member.file);
+                            stale_groups.insert(
+                                ordinal,
+                                (
+                                    Some(member.file),
+                                    format!(
+                                        "Album group is incomplete because {} has no measurement; rescan before writing album tags",
+                                        member.title
+                                    ),
+                                ),
+                            );
+                            break;
+                        };
+                        let ok = storage
+                            .resolve_local_file(member.file)
+                            .ok()
+                            .and_then(|path| write::fingerprint(&path).ok())
+                            .is_some_and(|current| {
+                                current.content_digest == measurement.signature.content_digest
+                            });
+                        if !ok {
+                            let _ = storage.invalidate_replaygain_for_file(member.file);
+                            stale_groups.insert(
+                                ordinal,
+                                (
+                                    Some(member.file),
+                                    format!(
+                                        "Album group is stale because {} changed since review; rescan before writing album tags",
+                                        member.title
+                                    ),
+                                ),
+                            );
+                            break;
+                        }
+                    }
                 }
             }
-            if let Some((changed_file, changed_title)) = changed_member {
-                let _ = storage.mark_scan_stale(scan);
-                for target in group_targets {
-                    let kind = if target.file == changed_file {
-                        TagWriteOutcomeKind::ChangedSinceReview
-                    } else {
-                        TagWriteOutcomeKind::Skipped(format!(
-                            "Album group is stale because {changed_title} changed since review; rescan before writing album tags"
-                        ))
-                    };
-                    outcomes_by_file.insert(
-                        target.file,
-                        TagWriteFileOutcome {
-                            file: target.file,
-                            title: target.title.clone(),
-                            kind,
-                            backup: None,
-                        },
+            _ => {
+                for &ordinal in &album_groups {
+                    stale_groups.insert(
+                        ordinal,
+                        (
+                            None,
+                            "Scan result is stale; rescan before writing album tags".into(),
+                        ),
                     );
-                    done_count += 1;
                 }
-                continue;
             }
         }
+        // Update any already-recorded Unchanged outcome for a contributor that changed after review.
+        for &(changed_file, _) in stale_groups.values() {
+            if let Some(changed_file) = changed_file
+                && let Some(outcome) = outcomes_by_file.get_mut(&changed_file)
+                && outcome.kind == TagWriteOutcomeKind::Unchanged
+            {
+                outcome.kind = TagWriteOutcomeKind::ChangedSinceReview;
+            }
+        }
+    }
+
+    let empty_images = HashMap::new();
+    let mut done_count = outcomes_by_file.len();
+
+    for (album, group_targets) in grouped_albums {
+        let mut valid_targets = Vec::with_capacity(group_targets.len());
+        for target in group_targets {
+            if let Some((changed_file, reason)) = stale_groups.get(&target.group_ordinal) {
+                let kind = if *changed_file == Some(target.file) {
+                    TagWriteOutcomeKind::ChangedSinceReview
+                } else {
+                    TagWriteOutcomeKind::Skipped(reason.clone())
+                };
+                outcomes_by_file.insert(
+                    target.file,
+                    TagWriteFileOutcome {
+                        file: target.file,
+                        title: target.title.clone(),
+                        kind,
+                        backup: None,
+                    },
+                );
+                done_count += 1;
+            } else {
+                valid_targets.push(target);
+            }
+        }
+        if valid_targets.is_empty() {
+            continue;
+        }
+        let group_targets = valid_targets;
 
         let plans: Vec<TargetPlan> = group_targets
             .iter()
@@ -716,6 +811,7 @@ fn to_storage_state(state: &TargetState) -> TagTargetState {
 
 fn skipped(
     file: MediaFileId,
+    group_ordinal: usize,
     album: Option<ReleaseId>,
     title: String,
     path: Option<PathBuf>,
@@ -723,6 +819,7 @@ fn skipped(
 ) -> TagWriteTarget {
     TagWriteTarget {
         file,
+        group_ordinal,
         album,
         title,
         path,
@@ -969,5 +1066,46 @@ mod tests {
         let stale_preview = review(&storage2, scan_id2).unwrap();
         assert_eq!(stale_preview.writable_count(), 0);
         assert_eq!(stale_preview.skipped_count(), 2);
+
+        // 3. Mutation of a previously-written contributor (excluded from retry_targets) before
+        //    retry also blocks writing obsolete album tags into the deferred sibling.
+        let (dir3, storage3, scan_id3, paths3) = setup_scanned_album();
+        let preview3 = review(&storage3, scan_id3).unwrap();
+        let in_use3 = Mutex::new(Some(paths3[1].clone()));
+        let first_attempt = execute(
+            &storage3,
+            &preview3.targets,
+            scan_id3,
+            &HashMap::new(),
+            &dir3.path().join("tag-backups"),
+            &in_use3,
+            &CancelToken::new(),
+            |_, _, _| {},
+        );
+        assert_eq!(first_attempt.written_count(), 1);
+        assert_eq!(first_attempt.deferred_count(), 1);
+
+        let mut bytes3 = fs::read(&paths3[0]).unwrap();
+        bytes3.push(0);
+        fs::write(&paths3[0], bytes3).unwrap();
+
+        *in_use3.lock().unwrap() = None;
+        let retry_report = execute(
+            &storage3,
+            &first_attempt.retry_targets,
+            scan_id3,
+            &first_attempt.previous_jobs,
+            &dir3.path().join("tag-backups"),
+            &in_use3,
+            &CancelToken::new(),
+            |_, _, _| {},
+        );
+        assert_eq!(retry_report.written_count(), 0);
+        assert!(
+            retry_report
+                .outcomes
+                .iter()
+                .any(|o| matches!(o.kind, TagWriteOutcomeKind::Skipped(_)))
+        );
     }
 }
