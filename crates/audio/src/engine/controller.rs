@@ -415,10 +415,10 @@ impl Controller {
                 self.publish();
             }
             Command::UpdateReplayGain(gains) => {
+                let require = gains
+                    .values()
+                    .any(|g| g.effective_mode != parabolica_domain::gain::EffectiveGainMode::Off);
                 if let Some(sequence) = &mut self.sequence {
-                    let require = gains.values().any(|g| {
-                        g.effective_mode != parabolica_domain::gain::EffectiveGainMode::Off
-                    });
                     sequence.set_require_resolved_gains(require);
                     sequence.set_gains(gains.clone());
                 }
@@ -435,6 +435,7 @@ impl Controller {
                         self.publish();
                     } else if let Some(sequence) = self.sequence.clone()
                         && let Some(current) = &self.current
+                        && (!require || current.replaygain.is_some())
                         && let Ok(index) = sequence.index(current.entry)
                     {
                         let position =
@@ -453,12 +454,38 @@ impl Controller {
                 if let Some(sequence) = &mut self.sequence {
                     sequence.merge_gains(gains.clone());
                 }
+                let mut current_resolved = false;
+                if let Some(current) = &mut self.current
+                    && current.replaygain.is_none()
+                    && let Some(resolved) = gains.get(&current.entry)
+                {
+                    current.replaygain = Some(resolved.clone());
+                    current_resolved = true;
+                }
                 if let Some(stream) = &self.stream {
-                    stream.worker.send(WorkerCommand::UpdateGains {
-                        generation: self.generations.current(),
-                        gains,
-                        apply_to_current: false,
-                    });
+                    if current_resolved
+                        && !self.want_playing
+                        && let Some(sequence) = self.sequence.clone()
+                        && let Some(current) = &self.current
+                        && let Ok(index) = sequence.index(current.entry)
+                    {
+                        let position =
+                            self.position().map_or(current.requested_position, |stamp| {
+                                frames_to_duration(stamp.frame, stamp.rate)
+                            });
+                        self.load_sequence(sequence, index, position, true, false);
+                    } else {
+                        stream.worker.send(WorkerCommand::UpdateGains {
+                            generation: self.generations.current(),
+                            gains,
+                            apply_to_current: false,
+                        });
+                        if current_resolved {
+                            self.publish();
+                        }
+                    }
+                } else if current_resolved {
+                    self.publish();
                 }
             }
         }
@@ -591,9 +618,12 @@ impl Controller {
         };
         if sequence.index(current.entry).is_err() {
             sequence.prepend_detached(current.entry, current.source.clone());
-            if let Some(rg) = &current.replaygain {
-                sequence.gains.insert(current.entry, rg.clone());
-            }
+        }
+        if let Some(rg) = &current.replaygain {
+            sequence
+                .gains
+                .entry(current.entry)
+                .or_insert_with(|| rg.clone());
         }
         let index = sequence
             .index(current.entry)
