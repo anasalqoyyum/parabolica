@@ -4,9 +4,11 @@
 //! original as it was and removes the temporary file. A write is refused when the file no longer
 //! matches the full-content signature recorded at review.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use parabolica_domain::files::{ContentDigest, FileSignature};
@@ -80,6 +82,36 @@ pub fn read_tags(path: &Path) -> Result<FileTags, TagError> {
     FileTags::from_metadata(&flac::read_metadata(&mut reader)?)
 }
 
+/// Process-wide per-path guard so concurrent tag writers serialize preparation through replacement.
+#[derive(Debug)]
+pub(crate) struct PathReservation {
+    key: PathBuf,
+}
+
+impl Drop for PathReservation {
+    fn drop(&mut self) {
+        let (lock, ready) = path_reservations();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.key);
+        ready.notify_all();
+    }
+}
+
+fn path_reservations() -> &'static (Mutex<HashSet<PathBuf>>, Condvar) {
+    static RESERVATIONS: OnceLock<(Mutex<HashSet<PathBuf>>, Condvar)> = OnceLock::new();
+    RESERVATIONS.get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()))
+}
+
+pub(crate) fn reserve_path(path: &Path) -> PathReservation {
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (lock, ready) = path_reservations();
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !active.insert(key.clone()) {
+        active = ready.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    PathReservation { key }
+}
+
 /// A verified temporary file and backup, waiting for [`Prepared::commit`].
 #[derive(Debug)]
 pub struct Prepared {
@@ -88,6 +120,7 @@ pub struct Prepared {
     backup: PathBuf,
     reviewed: FileSignature,
     digest: ContentDigest,
+    _reservation: PathReservation,
 }
 
 impl Prepared {
@@ -175,6 +208,7 @@ pub fn prepare(
             "The reviewed signature has no content digest".into(),
         ));
     };
+    let mut reservation = Some(reserve_path(target));
     let metadata = fs::metadata(target).map_err(|e| failure(e, "File unavailable"))?;
     if metadata.permissions().readonly() {
         return Err(WriteError::Failed("File is read-only".into()));
@@ -205,6 +239,7 @@ pub fn prepare(
             backup: backup.to_owned(),
             reviewed: reviewed.clone(),
             digest,
+            _reservation: reservation.take().expect("path reservation held"),
         }))
     });
     if !matches!(result, Ok(Preparation::Ready(_))) {
@@ -388,6 +423,7 @@ pub fn restore(
     written: &FileSignature,
     temp: &Path,
 ) -> Result<FileSignature, WriteError> {
+    let _reservation = reserve_path(target);
     let current = fingerprint(target).map_err(|e| failure(e, "File unavailable"))?;
     if current.size_bytes != written.size_bytes || current.content_digest != written.content_digest
     {
