@@ -183,6 +183,7 @@ struct Track {
     primed: bool,
     decoder_done: bool,
     waiting_for_gain: Option<usize>,
+    waiting_for_live_gain: bool,
     finished: bool,
 }
 
@@ -203,17 +204,17 @@ struct Worker {
 impl Worker {
     fn run(mut self) {
         loop {
-            let busy =
-                self.track.as_ref().is_some_and(|track| {
-                    !track.finished
-                        && (track.pending_at < track.pending.len()
-                            || track.waiting_for_gain.is_none_or(|index| {
+            let busy = self.track.as_ref().is_some_and(|track| {
+                !track.finished
+                    && (track.pending_at < track.pending.len()
+                        || (!track.waiting_for_live_gain
+                            && track.waiting_for_gain.is_none_or(|index| {
                                 !track.sequence.require_resolved_gains
                                     || track.sequence.entries.get(index).is_some_and(|(id, _)| {
                                         track.sequence.gain_for(*id).is_some()
                                     })
-                            }))
-                });
+                            })))
+            });
             let command = if busy {
                 match self.commands.try_recv() {
                     Ok(command) => Some(command),
@@ -276,10 +277,28 @@ impl Worker {
                         track.sequence.set_require_resolved_gains(require);
                         track.sequence.set_gains(gains);
                         let entry = track.sequence.entries[track.index].0;
-                        let resolved = track.sequence.gain_for(entry).cloned();
-                        track.gain.ramp_to(resolved.as_ref());
+                        match track.sequence.gain_for(entry).cloned() {
+                            Some(resolved) => {
+                                track.waiting_for_live_gain = false;
+                                track.gain.ramp_to(Some(&resolved));
+                            }
+                            None if require => {
+                                track.waiting_for_live_gain = true;
+                            }
+                            None => {
+                                track.waiting_for_live_gain = false;
+                                track.gain.ramp_to(None);
+                            }
+                        }
                     } else {
                         track.sequence.merge_gains(gains);
+                        if track.waiting_for_live_gain {
+                            let entry = track.sequence.entries[track.index].0;
+                            if let Some(resolved) = track.sequence.gain_for(entry).cloned() {
+                                track.waiting_for_live_gain = false;
+                                track.gain.ramp_to(Some(&resolved));
+                            }
+                        }
                     }
                 }
             }
@@ -414,6 +433,7 @@ impl Worker {
             primed: false,
             decoder_done: false,
             waiting_for_gain: None,
+            waiting_for_live_gain: false,
             finished: false,
         });
         Ok(())
@@ -629,6 +649,9 @@ impl Worker {
                     track.primed = true;
                     self.report(track.generation, WorkerReport::Primed);
                 }
+            } else if track.waiting_for_live_gain {
+                self.track = Some(track);
+                return false;
             } else if let Some(waiting_index) = track.waiting_for_gain {
                 let ready = !track.sequence.require_resolved_gains
                     || track

@@ -1333,3 +1333,118 @@ fn replaygain_update_while_paused_stream_is_priming_applies_on_resume() {
         captured[captured.len() - 2]
     );
 }
+
+#[test]
+fn live_update_waits_when_decoder_prefetched_ahead_into_unresolved_entry() {
+    use crate::dsp::replaygain::{GainSourceInput, resolve};
+    use parabolica_domain::gain::{
+        AnalysisSource, Decibels, GainMeasurement, LinearPeak, PeakMethod, PeakProtection,
+        PeakProvenance, PlaybackContext, ReplayGainMode, ReplayGainSettings,
+    };
+    use std::collections::HashMap;
+
+    let write_const_wav = |path: &Path, sample: i16, frames: usize| {
+        let mut data = Vec::with_capacity(frames * 4);
+        for _ in 0..frames {
+            data.extend_from_slice(&sample.to_le_bytes());
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let t1 = dir.path().join("t1.wav");
+    let t2 = dir.path().join("t2.wav");
+    // Short t1 (240 frames = 5 ms) lets the decoder prefetch immediately into long t2 (48_000 frames = 1 s).
+    write_const_wav(&t1, 16_384, 240);
+    write_const_wav(&t2, 26_214, 48_000); // ~0.8
+
+    let e1 = QueueEntryId::generate();
+    let e2 = QueueEntryId::generate();
+    let sequence = PlaybackSequence::new(
+        vec![
+            (e1, ResolvedSource::local_file(MediaFileId::generate(), t1)),
+            (e2, ResolvedSource::local_file(MediaFileId::generate(), t2)),
+        ],
+        RepeatMode::Off,
+    )
+    .unwrap();
+
+    let mut harness = Harness::new(48_000);
+    harness
+        .engine
+        .start_sequence(sequence, e1, Duration::ZERO, false)
+        .unwrap();
+    harness.wait_transport(TransportState::Playing);
+
+    // Send a live update containing ONLY e1 (simulating Immediate while decoder already opened e2).
+    let settings = ReplayGainSettings {
+        mode: ReplayGainMode::Track,
+        source: AnalysisSource::AppLibrary,
+        preamp_with_rg: Decibels::ZERO,
+        preamp_without_rg: Decibels::ZERO,
+        peak_protection: PeakProtection::PreventClipping,
+        ceiling_dbfs: Decibels::ZERO,
+    };
+    let rg1 = resolve(
+        settings,
+        PlaybackContext::Mixed,
+        GainSourceInput::Available {
+            track: Some(GainMeasurement {
+                gain: Decibels::new(-6.0206).unwrap(),
+                peak: LinearPeak::new(0.5),
+                peak_method: PeakMethod::Sample,
+            }),
+            album: None,
+            track_peak_only: None,
+            album_peak_only: None,
+            peak_provenance: PeakProvenance::Sample,
+        },
+    );
+    let rg2 = resolve(
+        settings,
+        PlaybackContext::Mixed,
+        GainSourceInput::Available {
+            track: Some(GainMeasurement {
+                gain: Decibels::new(-12.0412).unwrap(),
+                peak: LinearPeak::new(0.8),
+                peak_method: PeakMethod::Sample,
+            }),
+            album: None,
+            track_peak_only: None,
+            album_peak_only: None,
+            peak_provenance: PeakProvenance::Sample,
+        },
+    );
+
+    let mut partial = HashMap::new();
+    partial.insert(e1, rg1);
+    harness.engine.update_replaygain(partial);
+
+    // Deliver e2's gain shortly after via pending merge.
+    std::thread::sleep(Duration::from_millis(20));
+    let mut pending = HashMap::new();
+    pending.insert(e2, rg2);
+    harness.engine.update_pending_replaygain(pending);
+
+    let ended = harness.wait_transport(TransportState::Stopped);
+    let captured = harness.capture.epoch(ended.playback.generation.get());
+    assert_eq!(captured.len(), (240 + 48_000) * 2);
+    // Tail of t2 must settle to -12.04 dB (0.8 * 0.25 = 0.2), never unity 0.8!
+    let tail = captured[captured.len() - 2];
+    assert!((tail - 0.2).abs() < 1e-3, "tail={tail}");
+}
