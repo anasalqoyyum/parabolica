@@ -38,7 +38,7 @@ use super::host::{Bounds, HostError, HostEvent, HostOptions, PlayerHost, pump_pe
 use super::profile::ProfileDir;
 use super::session::WebView2PlaybackSession;
 use crate::playback::{
-    Generation, ProviderPlaybackSession, SessionError, SessionEvent, TerminalError,
+    Generation, PlayerState, ProviderPlaybackSession, SessionError, SessionEvent, TerminalError,
 };
 use crate::transport::browser::{APP_ID, PlayerRequest, Request, runtime_unavailable};
 use crate::transport::identity::EmbedIdentity;
@@ -451,8 +451,16 @@ impl Worker {
         let Some(player) = &mut self.player else {
             return;
         };
+        let mut playing = false;
         while let Some(event) = player.session.poll_event() {
             player.failed |= matches!(event, SessionEvent::Terminal(_));
+            playing |= matches!(
+                event,
+                SessionEvent::State {
+                    state: PlayerState::Playing,
+                    ..
+                }
+            );
             let _ = self.events.send(event);
         }
         if player.window.close_requested() {
@@ -460,8 +468,8 @@ impl Worker {
             return;
         }
         let minimized = player.window.is_minimized();
-        if minimized && !player.minimized {
-            let _ = player.session.pause();
+        if minimized && (!player.minimized || playing) {
+            let _ = player.session.pause_hidden();
         }
         player.minimized = minimized;
         if !minimized {

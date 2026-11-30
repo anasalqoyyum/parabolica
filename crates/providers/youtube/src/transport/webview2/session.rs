@@ -96,6 +96,15 @@ impl WebView2PlaybackSession {
         self.host.post(&message).map_err(|_| SessionError::Host)
     }
 
+    /// Pauses a player that is no longer displayed. While the page loads or recovers, the item
+    /// it restores is cued instead.
+    pub fn pause_hidden(&mut self) -> Result<(), SessionError> {
+        match self.tracker.pause_hidden()? {
+            Some(message) => self.host.post(&message).map_err(|_| SessionError::Host),
+            None => Ok(()),
+        }
+    }
+
     fn handle(&mut self, event: HostEvent) {
         if self.diagnostics.len() == DIAGNOSTIC_LIMIT {
             self.diagnostics.pop_front();

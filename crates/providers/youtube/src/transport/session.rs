@@ -136,6 +136,20 @@ impl SessionTracker {
         Ok(message)
     }
 
+    /// Pauses a player that is no longer displayed. While the page loads or recovers it cannot
+    /// take the pause, so the item it restores at `Ready` is cued instead, and returns `None`.
+    pub fn pause_hidden(&mut self) -> Result<Option<HostMessage>, SessionError> {
+        match self.command(HostCommand::Pause, Some(false)) {
+            Err(SessionError::NotReady) => {
+                self.wants_playing = false;
+                // The restore is the next command posted, and it carries this intent.
+                self.intent = self.sequence + 1;
+                Ok(None)
+            }
+            result => result.map(Some),
+        }
+    }
+
     /// The page was reloaded or recreated: it is not ready and has forgotten the item.
     pub fn page_reset(&mut self) {
         self.ready = false;
@@ -494,6 +508,70 @@ mod tests {
             .unwrap();
         tracker.accept(reply(&tracker, state(PlayerState::Playing, 40)));
         assert!(matches!(recover(&mut tracker), HostCommand::Load { .. }));
+    }
+
+    #[test]
+    fn hiding_the_player_before_its_first_ready_cues_the_item() {
+        let mut tracker = SessionTracker::default();
+        tracker
+            .begin(item("M7lc1UVf-VE"), Duration::from_secs(7), true)
+            .unwrap();
+        assert_eq!(tracker.pause_hidden(), Ok(None));
+
+        assert_eq!(
+            tracker.accept(message(Generation::default(), 0, PageEvent::Ready)),
+            Some(SessionEvent::Ready)
+        );
+        assert_eq!(
+            tracker.restore().unwrap().command,
+            HostCommand::Cue {
+                video: VideoId::parse("M7lc1UVf-VE").unwrap(),
+                start: Duration::from_secs(7)
+            }
+        );
+    }
+
+    #[test]
+    fn hiding_the_player_during_recovery_cues_the_item() {
+        let mut tracker = ready_tracker();
+        let loaded = tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
+            .unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 0)));
+        tracker.accept(reply(&tracker, progress(20)));
+
+        tracker.page_reset();
+        assert_eq!(tracker.pause_hidden(), Ok(None));
+        // A playing state the crashed page sent before the reset does not undo the pause.
+        tracker.accept(message(
+            loaded.generation,
+            loaded.sequence,
+            state(PlayerState::Playing, 21),
+        ));
+        tracker.accept(message(Generation::default(), 0, PageEvent::Ready));
+        let restore = tracker.restore().unwrap();
+        assert_eq!(
+            restore.command,
+            HostCommand::Cue {
+                video: VideoId::parse("M7lc1UVf-VE").unwrap(),
+                start: Duration::from_secs(21)
+            }
+        );
+
+        // The user starts the cued item inside the restored player.
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 21)));
+        assert!(matches!(recover(&mut tracker), HostCommand::Load { .. }));
+    }
+
+    #[test]
+    fn hiding_a_ready_player_pauses_it() {
+        let mut tracker = ready_tracker();
+        tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
+            .unwrap();
+        let pause = tracker.pause_hidden().unwrap().expect("a pause to post");
+        assert_eq!(pause.command, HostCommand::Pause);
+        assert!(matches!(recover(&mut tracker), HostCommand::Cue { .. }));
     }
 
     #[test]
