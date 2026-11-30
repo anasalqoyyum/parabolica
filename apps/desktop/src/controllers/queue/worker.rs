@@ -69,6 +69,7 @@ pub(super) struct Worker {
     rg_resolver: ReplayGainResolver,
     rg_request_id: u64,
     pending_rg_start_paused: Option<bool>,
+    pending_rg_live_update: bool,
     current_resolved_gain: Option<(QueueEntryId, parabolica_domain::gain::ResolvedReplayGain)>,
 }
 
@@ -114,6 +115,7 @@ impl Worker {
             rg_resolver,
             rg_request_id: 0,
             pending_rg_start_paused: None,
+            pending_rg_live_update: false,
             current_resolved_gain: None,
         }
     }
@@ -131,6 +133,7 @@ impl Worker {
             if shutdown.load(Ordering::Acquire) {
                 self.rg_resolver.cancel();
                 self.pending_rg_start_paused = None;
+                self.pending_rg_live_update = false;
                 while let Ok(command) = commands.try_recv() {
                     self.capture_position();
                     if let Err(error) = self.command(command) {
@@ -494,6 +497,7 @@ impl Worker {
                             .collect();
                         self.current_resolved_gain =
                             bypassed.get(&entry).cloned().map(|g| (entry, g));
+                        self.pending_rg_live_update = false;
                         self.engine.update_replaygain(bypassed);
                         self.fence(true);
                         self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
@@ -502,6 +506,7 @@ impl Worker {
                         self.submit_rg_job(entries, ResolveTarget::LiveUpdate, false);
                     }
                 } else {
+                    self.pending_rg_live_update = false;
                     self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
                 }
             }
@@ -512,6 +517,12 @@ impl Worker {
             Command::DriverPanel => {
                 self.paused = true;
                 self.stamp = None;
+                if self.pending_rg_start_paused.is_some() {
+                    self.pending_rg_start_paused = Some(true);
+                    if self.queue.current().is_some() {
+                        self.transport = TransportState::Paused;
+                    }
+                }
                 self.engine.driver_panel();
                 self.fence(true);
             }
@@ -539,6 +550,12 @@ impl Worker {
                 self.view.output_settings_error = None;
                 self.paused = true;
                 self.stamp = None;
+                if self.pending_rg_start_paused.is_some() {
+                    self.pending_rg_start_paused = Some(true);
+                    if self.queue.current().is_some() {
+                        self.transport = TransportState::Paused;
+                    }
+                }
                 self.view.asio_capabilities = None;
                 self.view.asio_error = None;
                 self.engine.select_output(selection);
@@ -637,7 +654,12 @@ impl Worker {
                     } else if self.view.replaygain_settings.mode == ReplayGainMode::Off {
                         self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, true);
                     } else if let Ok((entries, _)) = self.resolve_sequence_entries(entry) {
-                        self.submit_rg_job(entries, ResolveTarget::PendingOnly, true);
+                        let target = if self.pending_rg_live_update {
+                            ResolveTarget::LiveUpdate
+                        } else {
+                            ResolveTarget::PendingOnly
+                        };
+                        self.submit_rg_job(entries, target, true);
                     }
                 } else {
                     self.view.replaygain_comparison = None;
@@ -697,6 +719,7 @@ impl Worker {
         self.paused = paused;
         self.stamp = None;
         self.pending_rg_start_paused = None;
+        self.pending_rg_live_update = false;
         self.rg_request_id = self.rg_request_id.wrapping_add(1);
         self.rg_resolver.cancel();
         let Some(entry) = self.queue.current() else {
@@ -817,9 +840,11 @@ impl Worker {
         self.engine.update_sequence(sequence);
         self.fence(true);
         if self.view.replaygain_settings.mode == ReplayGainMode::Off {
+            self.pending_rg_live_update = false;
             self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
-        } else if self.view.replaygain_settings.mode == ReplayGainMode::Auto
-            && context != previous_context
+        } else if self.pending_rg_live_update
+            || (self.view.replaygain_settings.mode == ReplayGainMode::Auto
+                && context != previous_context)
         {
             self.submit_rg_job(entries, ResolveTarget::LiveUpdate, false);
         } else {
@@ -907,6 +932,11 @@ impl Worker {
     ) {
         self.rg_request_id = self.rg_request_id.wrapping_add(1);
         let id = self.rg_request_id;
+        if matches!(target, ResolveTarget::LiveUpdate) {
+            self.pending_rg_live_update = true;
+        } else if matches!(target, ResolveTarget::Start { .. }) {
+            self.pending_rg_live_update = false;
+        }
         let current = self.current_local_file();
         if current.is_none() && matches!(target, ResolveTarget::ComparisonOnly) {
             self.view.replaygain_comparison = None;
@@ -973,6 +1003,7 @@ impl Worker {
                             self.publish();
                         }
                         ResolveTarget::LiveUpdate => {
+                            self.pending_rg_live_update = false;
                             if let Some(current) = self.queue.current() {
                                 self.current_resolved_gain =
                                     gains.get(&current).cloned().map(|g| (current, g));
@@ -1400,9 +1431,15 @@ impl Worker {
             }
         }
         if self.view.replaygain_settings.mode == ReplayGainMode::Off {
+            self.pending_rg_live_update = false;
             self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
         } else if let Ok((entries, _)) = self.resolve_sequence_entries(id) {
-            self.submit_rg_job(entries, ResolveTarget::PendingOnly, false);
+            let target = if self.pending_rg_live_update {
+                ResolveTarget::LiveUpdate
+            } else {
+                ResolveTarget::PendingOnly
+            };
+            self.submit_rg_job(entries, target, false);
         }
         self.checkpoint_pending = true;
     }
