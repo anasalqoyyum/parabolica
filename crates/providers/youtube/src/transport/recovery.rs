@@ -39,12 +39,20 @@ pub enum RecoveryAction {
     GiveUp,
 }
 
-/// Allows at most `limit` recoveries within `window`.
+/// How long a loading or recovering player page may take to report `Ready`.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Allows at most `limit` recoveries within `window`, and treats a page that does not report
+/// `Ready` within the ready timeout as failed. Repeated ready timeouts exhaust the policy only
+/// when `limit` timeouts fit in `window`.
 #[derive(Debug, Clone)]
 pub struct RecoveryPolicy {
     limit: usize,
     window: Duration,
     recent: VecDeque<Instant>,
+    ready_timeout: Duration,
+    /// When the loading page must have reported `Ready`. `None` once it has, or after giving up.
+    ready_deadline: Option<Instant>,
 }
 
 impl Default for RecoveryPolicy {
@@ -59,7 +67,30 @@ impl RecoveryPolicy {
             limit,
             window,
             recent: VecDeque::with_capacity(limit),
+            ready_timeout: READY_TIMEOUT,
+            ready_deadline: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_ready_timeout(mut self, timeout: Duration) -> Self {
+        self.ready_timeout = timeout;
+        self
+    }
+
+    /// The page started loading at `now` and must report `Ready` within the ready timeout.
+    pub fn page_loading(&mut self, now: Instant) {
+        self.ready_deadline = Some(now + self.ready_timeout);
+    }
+
+    pub fn page_ready(&mut self) {
+        self.ready_deadline = None;
+    }
+
+    /// Whether the loading page missed its deadline for reporting `Ready`. The caller recovers
+    /// it with [`BackendFailure::ReadyTimeout`].
+    pub fn ready_overdue(&self, now: Instant) -> bool {
+        self.ready_deadline.is_some_and(|deadline| now >= deadline)
     }
 
     pub fn on_failure(&mut self, failure: BackendFailure, now: Instant) -> RecoveryAction {
@@ -71,16 +102,20 @@ impl RecoveryPolicy {
             self.recent.pop_front();
         }
         if self.recent.len() >= self.limit {
+            self.ready_deadline = None;
             return RecoveryAction::GiveUp;
         }
         self.recent.push_back(now);
+        // A reloaded or recreated page has to report `Ready` again.
+        self.page_loading(now);
         match failure {
             BackendFailure::BrowserExited => RecoveryAction::Recreate,
             BackendFailure::PageExited
             | BackendFailure::PageUnresponsive
             | BackendFailure::PlayerFrameExited
             | BackendFailure::PageLoadFailed
-            | BackendFailure::ApiUnavailable => RecoveryAction::Reload,
+            | BackendFailure::ApiUnavailable
+            | BackendFailure::ReadyTimeout => RecoveryAction::Reload,
         }
     }
 }
@@ -103,6 +138,7 @@ mod tests {
             BackendFailure::PlayerFrameExited,
             BackendFailure::PageLoadFailed,
             BackendFailure::ApiUnavailable,
+            BackendFailure::ReadyTimeout,
         ] {
             assert_eq!(policy.on_failure(failure, now), RecoveryAction::Reload);
         }
@@ -161,5 +197,59 @@ mod tests {
             ),
             RecoveryAction::Recreate
         );
+    }
+
+    /// Polls `policy` once per second from `start` until it gives up, like the session's service
+    /// loop, and returns when each ready timeout fired and what it did.
+    fn ready_timeouts(policy: &mut RecoveryPolicy, start: Instant) -> Vec<(u64, RecoveryAction)> {
+        let mut fired = Vec::new();
+        for second in 1..=600 {
+            let now = start + Duration::from_secs(second);
+            if policy.ready_overdue(now) {
+                let action = policy.on_failure(BackendFailure::ReadyTimeout, now);
+                fired.push((second, action));
+                if action == RecoveryAction::GiveUp {
+                    break;
+                }
+            }
+        }
+        fired
+    }
+
+    #[test]
+    fn a_page_that_never_gets_ready_is_reloaded_until_the_policy_gives_up() {
+        let start = Instant::now();
+        let mut policy = RecoveryPolicy::default();
+        policy.page_loading(start);
+        assert!(!policy.ready_overdue(start + READY_TIMEOUT - Duration::from_millis(1)));
+
+        assert_eq!(
+            ready_timeouts(&mut policy, start),
+            [
+                (15, RecoveryAction::Reload),
+                (30, RecoveryAction::Reload),
+                (45, RecoveryAction::Reload),
+                (60, RecoveryAction::GiveUp),
+            ]
+        );
+        assert!(!policy.ready_overdue(start + Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn ready_stops_the_timeout_until_the_next_recovery() {
+        let start = Instant::now();
+        let mut policy = RecoveryPolicy::new(3, Duration::from_secs(60))
+            .with_ready_timeout(Duration::from_secs(5));
+        policy.page_loading(start);
+        policy.page_ready();
+        assert!(!policy.ready_overdue(start + Duration::from_secs(60)));
+
+        let crash = start + Duration::from_secs(60);
+        assert_eq!(
+            policy.on_failure(BackendFailure::PageExited, crash),
+            RecoveryAction::Reload
+        );
+        assert!(!policy.ready_overdue(crash + Duration::from_secs(4)));
+        assert!(policy.ready_overdue(crash + Duration::from_secs(5)));
     }
 }

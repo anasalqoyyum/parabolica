@@ -34,11 +34,12 @@ impl WebView2PlaybackSession {
         parent: &impl HasWindowHandle,
         bounds: Bounds,
         options: HostOptions,
-        policy: RecoveryPolicy,
+        mut policy: RecoveryPolicy,
     ) -> Result<Self, HostError> {
         debug_assert_eq!(options.content, HostContent::Player);
         let (sender, receiver) = mpsc::channel();
         let host = PlayerHost::create(parent, bounds, options, sender)?;
+        policy.page_loading(Instant::now());
         Ok(Self {
             host,
             receiver,
@@ -119,6 +120,9 @@ impl WebView2PlaybackSession {
             }
             HostEvent::Page(message) => {
                 let ready = message.event == PageEvent::Ready;
+                if ready {
+                    self.policy.page_ready();
+                }
                 if let Some(event) = self.tracker.accept(message) {
                     self.events.push_back(event);
                 }
@@ -196,6 +200,9 @@ impl ProviderPlaybackSession for WebView2PlaybackSession {
     fn poll_event(&mut self) -> Option<SessionEvent> {
         while let Ok(event) = self.receiver.try_recv() {
             self.handle(event);
+        }
+        if self.tracker.terminal().is_none() && self.policy.ready_overdue(Instant::now()) {
+            self.recover(BackendFailure::ReadyTimeout);
         }
         self.events.pop_front()
     }

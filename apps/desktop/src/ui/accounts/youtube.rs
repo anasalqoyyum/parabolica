@@ -238,9 +238,9 @@ fn terminal(error: TerminalError) -> String {
 
 fn recovering(failure: BackendFailure) -> String {
     match failure {
-        BackendFailure::ApiUnavailable | BackendFailure::PageLoadFailed => {
-            "The YouTube player did not load. Retrying.".to_owned()
-        }
+        BackendFailure::ApiUnavailable
+        | BackendFailure::PageLoadFailed
+        | BackendFailure::ReadyTimeout => "The YouTube player did not load. Retrying.".to_owned(),
         _ => "The player's browser stopped. Restoring playback.".to_owned(),
     }
 }

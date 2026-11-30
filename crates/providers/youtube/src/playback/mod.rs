@@ -121,6 +121,9 @@ pub enum BackendFailure {
     PageLoadFailed,
     /// The YouTube IFrame API script did not load, usually because the network is unavailable.
     ApiUnavailable,
+    /// The embedded player did not become ready in time, for example because its frame was
+    /// blocked or the network dropped after the API script loaded.
+    ReadyTimeout,
 }
 
 /// A failure the session cannot recover from. Commands fail with it until the session is

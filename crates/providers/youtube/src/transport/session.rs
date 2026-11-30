@@ -29,6 +29,10 @@ pub struct SessionTracker {
     /// The sequence of the last command that set `wants_playing`. A state the page reported
     /// before handling it is older than that intent and does not change it.
     intent: u64,
+    /// The sequence of the last seek posted. A position the page reported before handling it is
+    /// older than the seek target and does not replace it. The page reports no position after a
+    /// seek while paused, so the target is what recovery restores.
+    seek: u64,
     terminal: Option<TerminalError>,
 }
 
@@ -133,6 +137,10 @@ impl SessionTracker {
             self.wants_playing = playing;
             self.intent = message.sequence;
         }
+        if let HostCommand::Seek(position) = message.command {
+            self.position = position;
+            self.seek = message.sequence;
+        }
         Ok(message)
     }
 
@@ -196,7 +204,9 @@ impl SessionTracker {
                 duration,
             } => {
                 self.state = Some(state);
-                self.position = position;
+                if message.handled >= self.seek {
+                    self.position = position;
+                }
                 // States reported after the page handled the latest intent include the user's
                 // own use of the player's controls.
                 if message.handled >= self.intent {
@@ -220,7 +230,9 @@ impl SessionTracker {
                 ) {
                     return None;
                 }
-                self.position = position;
+                if message.handled >= self.seek {
+                    self.position = position;
+                }
                 Some(SessionEvent::Progress {
                     generation,
                     position,
@@ -508,6 +520,66 @@ mod tests {
             .unwrap();
         tracker.accept(reply(&tracker, state(PlayerState::Playing, 40)));
         assert!(matches!(recover(&mut tracker), HostCommand::Load { .. }));
+    }
+
+    #[test]
+    fn recovery_restores_a_seek_made_while_paused() {
+        let mut tracker = ready_tracker();
+        tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
+            .unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 0)));
+        tracker.accept(reply(&tracker, progress(10)));
+        tracker.command(HostCommand::Pause, Some(false)).unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Paused, 10)));
+
+        // A paused player reports neither a state nor progress after seeking.
+        tracker
+            .command(HostCommand::Seek(Duration::from_secs(90)), None)
+            .unwrap();
+        assert_eq!(tracker.position(), Duration::from_secs(90));
+        assert_eq!(
+            recover(&mut tracker),
+            HostCommand::Cue {
+                video: VideoId::parse("M7lc1UVf-VE").unwrap(),
+                start: Duration::from_secs(90)
+            }
+        );
+    }
+
+    #[test]
+    fn positions_reported_before_a_seek_do_not_replace_its_target() {
+        let mut tracker = ready_tracker();
+        let loaded = tracker
+            .begin(item("M7lc1UVf-VE"), Duration::ZERO, true)
+            .unwrap();
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 0)));
+        tracker
+            .command(HostCommand::Seek(Duration::from_secs(90)), None)
+            .unwrap();
+
+        // Progress and a state the page sent before it handled the seek.
+        let stale = tracker.accept(message(loaded.generation, loaded.sequence, progress(11)));
+        assert!(stale.is_some(), "the progress is still shown");
+        tracker.accept(message(
+            loaded.generation,
+            loaded.sequence,
+            state(PlayerState::Buffering, 11),
+        ));
+        assert_eq!(tracker.state(), Some(PlayerState::Buffering));
+        assert_eq!(tracker.position(), Duration::from_secs(90));
+
+        // Positions after the seek apply.
+        tracker.accept(reply(&tracker, state(PlayerState::Playing, 90)));
+        tracker.accept(reply(&tracker, progress(92)));
+        assert_eq!(tracker.position(), Duration::from_secs(92));
+        assert_eq!(
+            recover(&mut tracker),
+            HostCommand::Load {
+                video: VideoId::parse("M7lc1UVf-VE").unwrap(),
+                start: Duration::from_secs(92)
+            }
+        );
     }
 
     #[test]
