@@ -149,6 +149,16 @@ struct Handle {
     command_error: Mutex<Option<String>>,
 }
 
+/// A settings change applied by the worker to its current settings, so successive UI changes
+/// compose instead of overwriting each other from a not-yet-updated snapshot.
+struct ReplayGainUpdate(Box<dyn FnOnce(&mut ReplayGainSettings) + Send>);
+
+impl std::fmt::Debug for ReplayGainUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplayGainUpdate")
+    }
+}
+
 #[derive(Debug)]
 enum Command {
     Queue(QueueCommand),
@@ -168,7 +178,7 @@ enum Command {
         position: Duration,
     },
     Volume(Volume),
-    SetReplayGain(ReplayGainSettings),
+    UpdateReplayGain(ReplayGainUpdate),
     SelectOutput(OutputSelection),
     RefreshOutputs,
     DriverPanel,
@@ -350,8 +360,17 @@ impl QueueService {
     pub fn set_volume(&self, volume: Volume) -> bool {
         self.send(Command::Volume(volume))
     }
+    #[cfg(test)]
     pub fn set_replaygain(&self, settings: ReplayGainSettings) -> bool {
-        self.send(Command::SetReplayGain(settings))
+        self.update_replaygain(move |current| *current = settings)
+    }
+    pub fn update_replaygain(
+        &self,
+        update: impl FnOnce(&mut ReplayGainSettings) + Send + 'static,
+    ) -> bool {
+        self.send(Command::UpdateReplayGain(ReplayGainUpdate(Box::new(
+            update,
+        ))))
     }
     pub fn create_playlist(&self, name: String) -> bool {
         self.send(Command::CreatePlaylist(name))

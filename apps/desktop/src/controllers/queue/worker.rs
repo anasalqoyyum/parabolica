@@ -439,7 +439,9 @@ impl Worker {
                 }
             }
             Command::Volume(volume) => self.engine.set_volume(volume),
-            Command::SetReplayGain(settings) => {
+            Command::UpdateReplayGain(update) => {
+                let mut settings = self.view.replaygain_settings;
+                (update.0)(&mut settings);
                 if let Some(storage) = &self.storage
                     && let Err(error) = storage.save_preference(&SavedReplayGain(settings))
                 {

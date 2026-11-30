@@ -77,10 +77,8 @@ impl ReplayGainSettingsView {
         }
     }
 
-    fn apply_settings(&self, mutator: impl FnOnce(&mut ReplayGainSettings)) {
-        let mut next = self.queue.snapshot().replaygain_settings;
-        mutator(&mut next);
-        self.queue.set_replaygain(next);
+    fn apply_settings(&self, mutator: impl FnOnce(&mut ReplayGainSettings) + Send + 'static) {
+        self.queue.update_replaygain(mutator);
     }
 }
 
@@ -183,7 +181,7 @@ impl Render for ReplayGainSettingsView {
                             .children(MODES.iter().map(|(_, text)| Radio::new(*text).label(*text)))
                             .on_change(cx.listener(|this, index: &usize, _, _| {
                                 let mode = MODES[*index].0;
-                                this.apply_settings(|s| s.mode = mode);
+                                this.apply_settings(move |s| s.mode = mode);
                             })),
                     )
                     .child(muted(
@@ -204,7 +202,7 @@ impl Render for ReplayGainSettingsView {
                             )
                             .on_change(cx.listener(|this, index: &usize, _, _| {
                                 let source = SOURCES[*index].0;
-                                this.apply_settings(|s| s.source = source);
+                                this.apply_settings(move |s| s.source = source);
                             })),
                     )
                     .child(muted(
@@ -246,7 +244,7 @@ impl Render for ReplayGainSettingsView {
                             )
                             .on_change(cx.listener(|this, index: &usize, _, _| {
                                 let protection = PROTECTIONS[*index].0;
-                                this.apply_settings(|s| s.peak_protection = protection);
+                                this.apply_settings(move |s| s.peak_protection = protection);
                             })),
                     )
                     .child(
@@ -265,7 +263,7 @@ impl Render for ReplayGainSettingsView {
                                     .on_change(cx.listener(|this, index: &usize, _, _| {
                                         let ceiling =
                                             ReplayGainSettings::clamp_ceiling(CEILINGS[*index].0);
-                                        this.apply_settings(|s| s.ceiling_dbfs = ceiling);
+                                        this.apply_settings(move |s| s.ceiling_dbfs = ceiling);
                                     })),
                             ),
                     ),
@@ -312,7 +310,7 @@ impl ReplayGainSettingsView {
                     .accessibility_label(format!("Decrease {title} by 1 dB"))
                     .disabled(at_min)
                     .on_click(cx.listener(move |this, _, _, _| {
-                        this.apply_settings(|s| {
+                        this.apply_settings(move |s| {
                             let target = if with_rg {
                                 &mut s.preamp_with_rg
                             } else {
@@ -338,7 +336,7 @@ impl ReplayGainSettingsView {
                     .accessibility_label(format!("Increase {title} by 1 dB"))
                     .disabled(at_max)
                     .on_click(cx.listener(move |this, _, _, _| {
-                        this.apply_settings(|s| {
+                        this.apply_settings(move |s| {
                             let target = if with_rg {
                                 &mut s.preamp_with_rg
                             } else {
@@ -356,7 +354,7 @@ impl ReplayGainSettingsView {
                     .accessibility_label(format!("Reset {title} to 0 dB"))
                     .disabled(is_zero)
                     .on_click(cx.listener(move |this, _, _, _| {
-                        this.apply_settings(|s| {
+                        this.apply_settings(move |s| {
                             let target = if with_rg {
                                 &mut s.preamp_with_rg
                             } else {
