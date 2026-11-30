@@ -125,8 +125,10 @@ fn settings_replaygain_controls_update_queue_settings_and_persist(cx: &mut TestA
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "settings did not update: {:?}",
-            state.replaygain_settings
+            "settings did not update: {:?}; settings error: {:?}; queue error: {:?}",
+            state.replaygain_settings,
+            state.replaygain_settings_error,
+            state.error
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }

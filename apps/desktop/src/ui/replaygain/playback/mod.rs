@@ -164,7 +164,7 @@ impl Render for ReplayGainSettingsView {
             .when_some(state.replaygain_settings_error.clone(), |view, error| {
                 view.child(warning("replaygain-settings-error", error, cx))
             })
-            .when(!state.storage_available, |view| {
+            .when(state.ready && !state.storage_available, |view| {
                 view.child(warning(
                     "replaygain-storage-unavailable",
                     "ReplayGain settings cannot be saved without the library database.".to_owned(),
