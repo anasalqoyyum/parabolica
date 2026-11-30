@@ -37,6 +37,7 @@ pub(crate) enum WorkerCommand {
     UpdateGains {
         generation: Generation,
         gains: HashMap<QueueEntryId, ResolvedReplayGain>,
+        apply_to_current: bool,
     },
     Stop {
         generation: Generation,
@@ -249,14 +250,22 @@ impl Worker {
                     self.report(generation, WorkerReport::Failed(error));
                 }
             }
-            WorkerCommand::UpdateGains { generation, gains } => {
+            WorkerCommand::UpdateGains {
+                generation,
+                gains,
+                apply_to_current,
+            } => {
                 if let Some(track) = &mut self.track
                     && track.generation == generation
                 {
-                    track.sequence.set_gains(gains);
-                    let entry = track.sequence.entries[track.index].0;
-                    let resolved = track.sequence.gain_for(entry).cloned();
-                    track.gain.ramp_to(resolved.as_ref());
+                    if apply_to_current {
+                        track.sequence.set_gains(gains);
+                        let entry = track.sequence.entries[track.index].0;
+                        let resolved = track.sequence.gain_for(entry).cloned();
+                        track.gain.ramp_to(resolved.as_ref());
+                    } else {
+                        track.sequence.merge_gains(gains);
+                    }
                 }
             }
             WorkerCommand::Stop { generation } => {

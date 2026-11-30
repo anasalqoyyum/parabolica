@@ -70,8 +70,9 @@ pub fn parse_gain_db(text: &str) -> Option<Decibels> {
     if trimmed.is_empty() {
         return None;
     }
-    let number = if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("db") {
-        trimmed[..trimmed.len() - 2].trim_end()
+    let bytes = trimmed.as_bytes();
+    let number = if bytes.len() >= 2 && bytes[bytes.len() - 2..].eq_ignore_ascii_case(b"db") {
+        trimmed[..bytes.len() - 2].trim_end()
     } else {
         trimmed
     };
@@ -332,5 +333,12 @@ mod tests {
         };
         assert!(!tags_differ(&app, &file_same));
         assert!(tags_differ(&app, &file_diff));
+    }
+
+    #[test]
+    fn parse_gain_db_rejects_multibyte_utf8_without_panicking() {
+        for bad in ["−", "−3.0 dB", "-6.5 €", "é", "€db", "dB", "日本語"] {
+            assert_eq!(parse_gain_db(bad), None, "expected {bad:?} to be rejected");
+        }
     }
 }

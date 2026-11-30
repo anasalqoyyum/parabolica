@@ -60,6 +60,10 @@ impl PlaybackSequence {
         self.gains = gains;
     }
 
+    pub fn merge_gains(&mut self, gains: HashMap<QueueEntryId, ResolvedReplayGain>) {
+        self.gains.extend(gains);
+    }
+
     pub fn entries(&self) -> &[(QueueEntryId, ResolvedSource)] {
         &self.entries
     }

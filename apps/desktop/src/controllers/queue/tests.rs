@@ -935,6 +935,7 @@ fn replaygain_auto_context_source_separation_and_live_updates_work_end_to_end() 
     let playing = wait(&service, |state| {
         state.transport == TransportState::Playing
             && state.replaygain_context == PlaybackContext::OrderedAlbum
+            && state.replaygain_comparison.is_some()
     });
     assert_eq!(playing.replaygain_settings.mode, ReplayGainMode::Off);
     assert!(matches!(
@@ -1106,4 +1107,169 @@ fn replaygain_auto_context_source_separation_and_live_updates_work_end_to_end() 
             && rg.status == GainSourceStatus::NotScanned
     });
     assert_eq!(rg_no_album.gain.applied, Decibels::ZERO);
+}
+
+#[test]
+fn refresh_after_publishing_scan_updates_upcoming_track_without_changing_current_track() {
+    use parabolica_audio::engine::EngineEvent;
+    use parabolica_domain::control::CancelToken;
+    use parabolica_domain::gain::{
+        AnalysisSource, Decibels, EffectiveGainMode, GainSourceStatus, PeakMethod, PeakProtection,
+        ReplayGainMode, ReplayGainSettings,
+    };
+    use parabolica_replaygain::analyze;
+    use parabolica_storage::replaygain::{ScanMember, ScanMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let library = dir.path().join("album");
+    std::fs::create_dir_all(&library).unwrap();
+    for name in ["loud-44100", "gated-48000"] {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/replaygain/fixtures")
+            .join(format!("{name}.flac"));
+        std::fs::copy(source, library.join(format!("{name}.flac"))).unwrap();
+    }
+
+    let storage = Storage::open(dir.path().join("app.db")).unwrap();
+    let root_id = parabolica_library::index::add_folder(&storage, &library).unwrap();
+    let root = storage
+        .library_roots()
+        .unwrap()
+        .into_iter()
+        .find(|r| r.id == root_id)
+        .unwrap();
+    parabolica_library::index::scan(&storage, &root, &CancelToken::new(), |_| {}).unwrap();
+    let candidates = storage.scan_candidates().unwrap();
+    assert_eq!(candidates.len(), 2);
+
+    // Enable Track + AppLibrary before any scan is published.
+    let (service, events) =
+        QueueService::start(Some(storage.clone()), Box::new(ClockOutput::default()));
+    wait(&service, |state| state.ready);
+    service.set_replaygain(ReplayGainSettings {
+        mode: ReplayGainMode::Track,
+        source: AnalysisSource::AppLibrary,
+        preamp_with_rg: Decibels::ZERO,
+        preamp_without_rg: Decibels::ZERO,
+        peak_protection: PeakProtection::PreventClipping,
+        ceiling_dbfs: Decibels::ZERO,
+    });
+    wait(&service, |state| {
+        state.replaygain_settings.mode == ReplayGainMode::Track
+    });
+
+    // Start playing track 1 while unscanned.
+    let sources: Vec<_> = candidates
+        .iter()
+        .map(|c| PlayableSource::LocalFile(c.file))
+        .collect();
+    service.enqueue_sources(sources, EnqueueMode::Now);
+    let started = wait(&service, |state| state.transport == TransportState::Playing);
+    let first_entry = started.entries[0].entry.id;
+    let second_entry = started.entries[1].entry.id;
+    assert_eq!(started.current, Some(first_entry));
+
+    // Pause track 1 right away so it doesn't finish before we publish the scan.
+    service.pause();
+    wait(&service, |state| state.transport == TransportState::Paused);
+
+    // Publish an App Library scan for both tracks while track 1 is still active.
+    let reviewed = vec![parabolica_storage::replaygain::ReviewedGroup {
+        name: "Test Album".into(),
+        warning: String::new(),
+        albums: vec![(
+            candidates[0].album,
+            candidates.iter().map(|c| c.file).collect(),
+        )],
+        members: candidates
+            .iter()
+            .map(|c| ScanMember {
+                file: c.file,
+                title: c.title.clone(),
+            })
+            .collect(),
+    }];
+    let scan_id = storage
+        .create_scan(reviewed, ScanMode::Tracks, PeakMethod::Sample)
+        .unwrap();
+    storage
+        .set_scan_state(
+            scan_id,
+            parabolica_storage::replaygain::ScanState::Scanning,
+            None,
+        )
+        .unwrap();
+    for candidate in &candidates {
+        let mut decoder = parabolica_audio::decode::Decoder::open(&candidate.path).unwrap();
+        let info = decoder.info();
+        let mut analyzer = parabolica_replaygain::analyze::Analyzer::new(
+            info.format.rate.hz(),
+            info.positioned_channel_mask().unwrap(),
+            PeakMethod::Sample,
+        )
+        .unwrap();
+        let mut pcm = Vec::new();
+        while decoder.next_block(&mut pcm).unwrap() > 0 {
+            analyzer.add(&pcm).unwrap();
+            pcm.clear();
+        }
+        let analysis = analyzer.finish().unwrap();
+        let sig = analyze::fingerprint(&candidate.path, || Ok(())).unwrap();
+        let cached = storage
+            .cache_scan_measurement(candidate.file, sig, analysis)
+            .unwrap();
+        storage
+            .record_scan_member(scan_id, candidate.file, Some(cached.id), None, false)
+            .unwrap();
+    }
+    storage.finish_scan(scan_id).unwrap();
+    storage.publish_scan(scan_id).unwrap();
+
+    // Scanner notifies the queue via Refresh.
+    service.refresh();
+    wait(&service, |state| {
+        matches!(
+            state.replaygain_comparison.as_ref().map(|c| &c.app),
+            Some(AppSourceSummary::Valid { .. })
+        )
+    });
+
+    // Resume track 1 and let it transition naturally to track 2.
+    service.resume();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut saw_track1_unchanged = false;
+    let mut saw_track2_measured = false;
+    while Instant::now() < deadline && !saw_track2_measured {
+        if let Ok(event) = events.recv_timeout(Duration::from_millis(20)) {
+            let snap = match event {
+                EngineEvent::Snapshot(s) => Some(s.state),
+                EngineEvent::Synchronized { snapshot, .. } => Some(*snapshot),
+                _ => None,
+            };
+            if let Some(snap) = snap
+                && let Some(rg) = snap.replaygain
+            {
+                if snap.playback.current == Some(first_entry)
+                    && rg.status == GainSourceStatus::NotScanned
+                {
+                    saw_track1_unchanged = true;
+                }
+                if snap.playback.current == Some(second_entry)
+                    && rg.effective_mode == EffectiveGainMode::Track
+                    && matches!(rg.status, GainSourceStatus::Measured { .. })
+                    && rg.gain.applied.get().abs() > 1.0
+                {
+                    saw_track2_measured = true;
+                }
+            }
+        }
+    }
+    assert!(
+        saw_track1_unchanged,
+        "track 1 should not be altered mid-playback"
+    );
+    assert!(
+        saw_track2_measured,
+        "upcoming track 2 should pick up the newly published scan automatically"
+    );
 }

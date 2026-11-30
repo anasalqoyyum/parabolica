@@ -214,6 +214,8 @@ pub struct GainProcessor {
     target_linear: f64,
     ramp_step: f64,
     limiter: Option<TruePeakLimiter>,
+    /// Chronologically buffered frames drained when a live change disables the true-peak limiter.
+    pending_out: Vec<PcmSample>,
 }
 
 impl GainProcessor {
@@ -229,6 +231,7 @@ impl GainProcessor {
             target_linear: linear,
             ramp_step: 0.0,
             limiter,
+            pending_out: Vec::new(),
         }
     }
 
@@ -267,6 +270,7 @@ impl GainProcessor {
         self.limiter = resolved
             .filter(|rg| rg.true_peak_limiter)
             .map(|rg| TruePeakLimiter::new(self.channels, self.sample_rate, rg.ceiling_linear()));
+        self.pending_out.clear();
     }
 
     fn configure_limiter(&mut self, resolved: Option<&ResolvedReplayGain>) {
@@ -278,6 +282,9 @@ impl GainProcessor {
                         limiter.set_ceiling(ceiling);
                     }
                     _ => {
+                        if let Some(mut old) = self.limiter.take() {
+                            old.flush(&mut self.pending_out);
+                        }
                         self.limiter = Some(TruePeakLimiter::new(
                             self.channels,
                             self.sample_rate,
@@ -287,17 +294,25 @@ impl GainProcessor {
                 }
             }
             None => {
-                self.limiter = None;
+                if let Some(mut old) = self.limiter.take() {
+                    old.flush(&mut self.pending_out);
+                }
             }
         }
     }
 
     pub fn is_passthrough(&self) -> bool {
-        self.current_linear == 1.0 && self.target_linear == 1.0 && self.limiter.is_none()
+        self.current_linear == 1.0
+            && self.target_linear == 1.0
+            && self.limiter.is_none()
+            && self.pending_out.is_empty()
     }
 
     /// Process interleaved `f64` PCM frames, writing output frames into `out`.
     pub fn process(&mut self, input: &[PcmSample], out: &mut Vec<PcmSample>) {
+        if !self.pending_out.is_empty() {
+            out.append(&mut self.pending_out);
+        }
         if self.is_passthrough() {
             out.extend_from_slice(input);
             return;
@@ -337,8 +352,12 @@ impl GainProcessor {
         }
     }
 
-    /// Flush any buffered lookahead frames (only non-empty when the true-peak limiter is active).
+    /// Flush any buffered lookahead frames (only non-empty when the true-peak limiter is active or
+    /// draining after a live disable).
     pub fn flush(&mut self, out: &mut Vec<PcmSample>) {
+        if !self.pending_out.is_empty() {
+            out.append(&mut self.pending_out);
+        }
         if let Some(limiter) = &mut self.limiter {
             limiter.flush(out);
         }
@@ -575,5 +594,55 @@ mod tests {
         assert!(left[..10].windows(2).all(|w| w[0] > w[1]), "{left:?}");
         assert!((left[10] - target.linear_gain()).abs() < 1e-5);
         assert!((left[19] - target.linear_gain()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn disabling_true_peak_limiter_preserves_buffered_frames_and_ramps_live_gain() {
+        let with_limiter = resolve(
+            ReplayGainSettings {
+                mode: ReplayGainMode::Track,
+                peak_protection: PeakProtection::TruePeak,
+                ceiling_dbfs: Decibels::ZERO,
+                ..ReplayGainSettings::default()
+            },
+            PlaybackContext::Mixed,
+            GainSourceInput::Available {
+                track: Some(measurement(-6.0206, Some(0.5), PeakMethod::TruePeak)),
+                album: None,
+                track_peak_only: None,
+                album_peak_only: None,
+                peak_provenance: PeakProvenance::TruePeak,
+            },
+        );
+        let mut proc = GainProcessor::new(1, 48_000, Some(&with_limiter));
+        let first_block: Vec<f64> = (1..=200).map(|i| i as f64 / 1000.0).collect();
+        let mut out = Vec::new();
+        proc.process(&first_block, &mut out);
+        // The lookahead FIFO holds 96 frames at 48 kHz.
+        assert_eq!(out.len(), 104);
+
+        // Disable ReplayGain (and its true-peak limiter) mid-stream.
+        let off =
+            ResolvedReplayGain::bypassed(PlaybackContext::Mixed, ReplayGainSettings::default());
+        proc.ramp_to(Some(&off));
+
+        let second_block: Vec<f64> = vec![0.4; 600];
+        proc.process(&second_block, &mut out);
+        proc.flush(&mut out);
+
+        // Zero frames dropped across the disable transition.
+        assert_eq!(out.len(), first_block.len() + second_block.len());
+        // The drained frames 104..200 keep the first block's exact chronological order and gain.
+        let g_old = with_limiter.linear_gain();
+        for (i, &sample) in out[..200].iter().enumerate() {
+            let expected = first_block[i] * g_old;
+            assert!(
+                (sample - expected).abs() < 1e-9,
+                "frame {i}: {sample} != {expected}"
+            );
+        }
+        // Right after frame 200, the live gain ramp smoothly rises toward unity (0.4 * 1.0 = 0.4).
+        assert!(out[200] < out[250] && out[250] < out[600]);
+        assert!((out[799] - 0.4).abs() < 1e-6);
     }
 }

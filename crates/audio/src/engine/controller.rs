@@ -60,6 +60,7 @@ pub(crate) enum Command {
     },
     SetVolume(Volume),
     UpdateReplayGain(HashMap<QueueEntryId, ResolvedReplayGain>),
+    UpdatePendingReplayGain(HashMap<QueueEntryId, ResolvedReplayGain>),
     SelectOutput(OutputSelection),
     InspectOutput,
     DriverPanel,
@@ -198,6 +199,12 @@ impl PlaybackEngine {
     /// Apply an explicit live ReplayGain setting change to the active sequence.
     pub fn update_replaygain(&self, gains: HashMap<QueueEntryId, ResolvedReplayGain>) {
         self.send(Command::UpdateReplayGain(gains));
+    }
+
+    /// Update pending sequence gains for upcoming track transitions without modifying the
+    /// currently playing track.
+    pub fn update_pending_replaygain(&self, gains: HashMap<QueueEntryId, ResolvedReplayGain>) {
+        self.send(Command::UpdatePendingReplayGain(gains));
     }
 }
 
@@ -419,6 +426,7 @@ impl Controller {
                         stream.worker.send(WorkerCommand::UpdateGains {
                             generation: self.generations.current(),
                             gains,
+                            apply_to_current: true,
                         });
                         self.publish();
                     } else if self.current.as_ref().is_some_and(|current| current.primed) {
@@ -439,6 +447,18 @@ impl Controller {
                     }
                 } else {
                     self.publish();
+                }
+            }
+            Command::UpdatePendingReplayGain(gains) => {
+                if let Some(sequence) = &mut self.sequence {
+                    sequence.merge_gains(gains.clone());
+                }
+                if let Some(stream) = &self.stream {
+                    stream.worker.send(WorkerCommand::UpdateGains {
+                        generation: self.generations.current(),
+                        gains,
+                        apply_to_current: false,
+                    });
                 }
             }
         }

@@ -91,21 +91,7 @@ impl TruePeakLimiter {
             // interpolated true peak scales identically by `required_gain`, and ramp smoothly across
             // the lookahead frames preceding the stencil.
             if required_gain < 1.0 {
-                let len = self.targets.len();
-                let hold_start = len.saturating_sub(4);
-                let ramp_start = hold_start.saturating_sub(self.lookahead.saturating_sub(4));
-                let span = (hold_start - ramp_start).max(1) as f64;
-                for (index, target) in self.targets.iter_mut().enumerate().skip(ramp_start) {
-                    let desired = if index >= hold_start {
-                        required_gain
-                    } else {
-                        let frac = ((index - ramp_start) as f64) / span;
-                        1.0 - (1.0 - required_gain) * frac
-                    };
-                    if desired < *target {
-                        *target = desired;
-                    }
-                }
+                self.apply_envelope(required_gain, 4);
             }
 
             if self.targets.len() > self.lookahead {
@@ -116,19 +102,39 @@ impl TruePeakLimiter {
 
     /// Drain all remaining buffered lookahead frames without dropping samples.
     pub fn flush(&mut self, out: &mut Vec<PcmSample>) {
-        // Measure trailing interpolation against zero so a final-sample overshoot is caught.
+        // Measure trailing interpolation against zero across the final 3 buffered frames and apply
+        // protection across that contributing stencil and its lookahead ramp.
         let tail_peak = self.measure_tail_true_peak();
         if tail_peak > self.ceiling && !self.targets.is_empty() {
             let required = ((self.ceiling * (1.0 - 1e-6)) / tail_peak).clamp(0.0, 1.0);
-            if let Some(last) = self.targets.back_mut() {
-                *last = last.min(required);
-            }
+            self.apply_envelope(required, 3);
         }
         while !self.targets.is_empty() {
             self.emit_one(out);
         }
         self.history.fill([0.0; 3]);
         self.gain = 1.0;
+    }
+
+    fn apply_envelope(&mut self, required_gain: f64, stencil_frames: usize) {
+        if required_gain >= 1.0 || self.targets.is_empty() {
+            return;
+        }
+        let len = self.targets.len();
+        let hold_start = len.saturating_sub(stencil_frames);
+        let ramp_start = hold_start.saturating_sub(self.lookahead.saturating_sub(stencil_frames));
+        let span = (hold_start - ramp_start).max(1) as f64;
+        for (index, target) in self.targets.iter_mut().enumerate().skip(ramp_start) {
+            let desired = if index >= hold_start {
+                required_gain
+            } else {
+                let frac = ((index - ramp_start) as f64) / span;
+                1.0 - (1.0 - required_gain) * frac
+            };
+            if desired < *target {
+                *target = desired;
+            }
+        }
     }
 
     fn emit_one(&mut self, out: &mut Vec<PcmSample>) {
@@ -179,6 +185,7 @@ impl TruePeakLimiter {
             peak = peak.max(x2.abs());
             for t in [0.25_f64, 0.5, 0.75] {
                 peak = peak.max(catmull_rom(x0, x1, x2, 0.0, t).abs());
+                peak = peak.max(catmull_rom(x1, x2, 0.0, 0.0, t).abs());
             }
         }
         peak
@@ -259,5 +266,38 @@ mod tests {
             "max_sample={max_sample} > {ceiling}"
         );
         assert!(max_tp <= ceiling + 1e-4, "max_tp={max_tp} > {ceiling}");
+    }
+
+    #[test]
+    fn flush_protects_tail_intersample_peak_across_stencil() {
+        let measure_with_tail = |samples: &[f64]| {
+            let mut padded = samples.to_vec();
+            padded.extend_from_slice(&[0.0, 0.0]);
+            measure_true_peak(&padded, 1)
+        };
+
+        // Short signal ending on an intersample peak against trailing silence.
+        let mut limiter = TruePeakLimiter::new(1, 48_000, 1.0);
+        let input = [0.0_f64, 1.0, 1.0];
+        let mut out = Vec::new();
+        limiter.process(&input, &mut out);
+        limiter.flush(&mut out);
+        assert_eq!(out.len(), input.len());
+        let peak = measure_with_tail(&out);
+        assert!(peak <= 1.0 + 1e-5, "tail true peak {peak} > 1.0: {out:?}");
+
+        // Longer track ending on an intersample peak after steady samples.
+        let mut limiter = TruePeakLimiter::new(1, 48_000, 0.9);
+        let mut long_input = vec![0.25_f64; 200];
+        long_input.extend_from_slice(&[0.0, 0.9, 0.9]);
+        let mut long_out = Vec::new();
+        limiter.process(&long_input, &mut long_out);
+        limiter.flush(&mut long_out);
+        assert_eq!(long_out.len(), long_input.len());
+        let long_peak = measure_with_tail(&long_out);
+        assert!(
+            long_peak <= 0.9 + 1e-5,
+            "long tail true peak {long_peak} > 0.9"
+        );
     }
 }
