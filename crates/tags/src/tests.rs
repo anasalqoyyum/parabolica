@@ -679,3 +679,139 @@ fn missing_comment_block_is_added_and_files_without_one_read_empty() {
     );
     assert_eq!(blocks(&path)[0].kind, flac::STREAMINFO);
 }
+
+#[test]
+fn concurrent_jobs_on_same_file_serialize_and_reject_stale_second_write() {
+    use std::sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::thread;
+    use std::time::Duration;
+
+    struct OverlapProbe {
+        in_flight: Arc<AtomicUsize>,
+        max_in_flight: Arc<AtomicUsize>,
+    }
+
+    impl Hooks for OverlapProbe {
+        fn at(&self, step: Step, _: &Path) -> io::Result<()> {
+            if step == Step::BeforeReplace {
+                let current = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(current, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(30));
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = rich_flac(dir.path(), "shared.flac");
+    let reviewed = write::fingerprint(&path).unwrap();
+    let first_plan = TargetPlan {
+        patch: TagPatch {
+            target: MediaFileId::generate(),
+            reviewed: reviewed.clone(),
+            fields: vec![replace(TagField::Title, "First Writer")],
+            artwork: Vec::new(),
+        },
+        path: path.clone(),
+    };
+    let second_plan = TargetPlan {
+        patch: TagPatch {
+            target: MediaFileId::generate(),
+            reviewed,
+            fields: vec![replace(
+                TagField::Custom("REPLAYGAIN_TRACK_GAIN".into()),
+                "-5.00 dB",
+            )],
+            artwork: Vec::new(),
+        },
+        path: path.clone(),
+    };
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let max_in_flight = Arc::new(AtomicUsize::new(0));
+    let start = Arc::new(Barrier::new(2));
+
+    let run_one = |target_plan: TargetPlan,
+                   backup_dir: PathBuf,
+                   start: Arc<Barrier>,
+                   in_flight: Arc<AtomicUsize>,
+                   max_in_flight: Arc<AtomicUsize>| {
+        thread::spawn(move || {
+            let targets = [target_plan];
+            let mut ledger = MemoryLedger::default();
+            let hooks = OverlapProbe {
+                in_flight,
+                max_in_flight,
+            };
+            start.wait();
+            job::run(
+                job::Job {
+                    id: JobId::generate(),
+                    targets: &targets,
+                    sidecars: &[],
+                    images: &HashMap::new(),
+                    backup_dir: &backup_dir,
+                },
+                &mut ledger,
+                &|_| false,
+                &CancelToken::new(),
+                &hooks,
+            )
+            .unwrap();
+            ledger.targets.pop().unwrap().1
+        })
+    };
+
+    let t1 = run_one(
+        first_plan,
+        dir.path().join("b1"),
+        Arc::clone(&start),
+        Arc::clone(&in_flight),
+        Arc::clone(&max_in_flight),
+    );
+    let t2 = run_one(
+        second_plan,
+        dir.path().join("b2"),
+        start,
+        in_flight,
+        max_in_flight.clone(),
+    );
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert_eq!(max_in_flight.load(Ordering::SeqCst), 1);
+
+    let tags = write::read_tags(&path).unwrap();
+    match (&r1, &r2) {
+        (TargetState::Written { .. }, TargetState::Changed) => {
+            assert!(
+                tags.comments()
+                    .iter()
+                    .any(|(k, v)| k == "TITLE" && v == "First Writer")
+            );
+            assert!(
+                !tags
+                    .comments()
+                    .iter()
+                    .any(|(k, v)| k == "REPLAYGAIN_TRACK_GAIN" && v == "-5.00 dB")
+            );
+        }
+        (TargetState::Changed, TargetState::Written { .. }) => {
+            assert!(
+                tags.comments()
+                    .iter()
+                    .any(|(k, v)| k == "REPLAYGAIN_TRACK_GAIN" && v == "-5.00 dB")
+            );
+            assert!(
+                !tags
+                    .comments()
+                    .iter()
+                    .any(|(k, v)| k == "TITLE" && v == "First Writer")
+            );
+        }
+        other => panic!("expected one Written and one Changed, got {other:?}"),
+    }
+}

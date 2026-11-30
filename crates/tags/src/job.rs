@@ -309,6 +309,7 @@ pub fn recover(
     reviewed: &FileSignature,
     state: &TargetState,
 ) -> TargetState {
+    let _reservation = write::reserve_path(path);
     let _ = fs::remove_file(temp_path(path, job));
     match state {
         TargetState::Pending => TargetState::Failed {

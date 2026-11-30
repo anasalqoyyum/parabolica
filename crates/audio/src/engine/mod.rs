@@ -24,6 +24,7 @@ use std::path::PathBuf;
 use parabolica_domain::control::{Generation, Versioned};
 use parabolica_domain::dispatch::Coalesce;
 use parabolica_domain::format::SourceFormat;
+use parabolica_domain::gain::ResolvedReplayGain;
 use parabolica_domain::ids::QueueEntryId;
 use parabolica_domain::output::{NegotiatedOutput, OutputDeviceId};
 use parabolica_domain::playback::{PlaybackSnapshot, PositionStamp};
@@ -46,6 +47,8 @@ pub struct EngineSnapshot {
     pub source: Option<SourceInfo>,
     /// The open device stream, also present between tracks.
     pub output: Option<NegotiatedOutput>,
+    /// Resolved ReplayGain state for the current entry.
+    pub replaygain: Option<ResolvedReplayGain>,
     pub underruns: u64,
     /// The last failure. Cleared when the next entry starts.
     pub failure: Option<PlaybackFailure>,

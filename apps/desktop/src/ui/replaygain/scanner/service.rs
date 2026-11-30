@@ -9,8 +9,9 @@ use parabolica_storage::{
     Storage,
     replaygain::{ReviewedGroup, ScanCandidate, ScanMode, ScanRecord, ScanState},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -18,6 +19,9 @@ use std::sync::{
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+use super::tags::{self, TagWritePreview, TagWriteReport, TagWriteTarget};
+use parabolica_domain::ids::ReleaseId;
 
 #[derive(Debug, Clone, Default)]
 pub struct Status {
@@ -38,6 +42,10 @@ pub struct Status {
     pub candidates: Arc<Vec<ScanCandidate>>,
     pub preview: Arc<Vec<ReviewedGroup>>,
     pub history: Arc<Vec<ScanRecord>>,
+    pub tag_write_preview: Option<Arc<TagWritePreview>>,
+    pub tag_write_report: Option<Arc<TagWriteReport>>,
+    pub saves_finished: u64,
+    pub tag_writes_finished: u64,
     pub error: Option<String>,
 }
 pub enum Command {
@@ -45,6 +53,9 @@ pub enum Command {
     Review(HashSet<MediaFileId>, ScanMode),
     Start(Vec<ReviewedGroup>, ScanMode, PeakMethod),
     Save(JobId),
+    ReviewTagWrite(JobId),
+    WriteTags(Arc<TagWritePreview>),
+    RetryTagWrite(JobId, Vec<TagWriteTarget>, HashMap<ReleaseId, JobId>),
     Shutdown,
 }
 pub struct ScannerService {
@@ -52,10 +63,17 @@ pub struct ScannerService {
     status: Arc<Mutex<Status>>,
     cancel: Arc<Mutex<CancelToken>>,
     playing: Arc<AtomicBool>,
+    in_use: Arc<Mutex<Option<PathBuf>>>,
     thread: Option<JoinHandle<()>>,
 }
 impl ScannerService {
     pub fn start(storage: Storage) -> Self {
+        let backups_root = storage
+            .path()
+            .parent()
+            .map(Path::to_owned)
+            .unwrap_or_default()
+            .join("tag-backups");
         let (sender, receiver) = mpsc::sync_channel(8);
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = status.clone();
@@ -63,6 +81,8 @@ impl ScannerService {
         let worker_cancel = cancel.clone();
         let playing = Arc::new(AtomicBool::new(false));
         let worker_playing = playing.clone();
+        let in_use = Arc::new(Mutex::new(None));
+        let worker_in_use = in_use.clone();
         let thread = thread::spawn(move || {
             // Interrupted runs remain visible and can be resumed as a newly reviewed job.
             match storage.scan_history() {
@@ -111,7 +131,68 @@ impl ScannerService {
                         mode,
                         method,
                     ),
-                    Command::Save(id) => save(&storage, &shared, &token, &worker_playing, id),
+                    Command::Save(id) => {
+                        let saved = save(&storage, &shared, &token, &worker_playing, id);
+                        if saved.is_ok() {
+                            update(&shared, |s| s.saves_finished += 1);
+                        }
+                        saved
+                    }
+                    Command::ReviewTagWrite(id) => tags::review(&storage, id).map(|preview| {
+                        update(&shared, |s| {
+                            s.tag_write_preview = Some(Arc::new(preview));
+                            s.tag_write_report = None;
+                        });
+                    }),
+                    Command::WriteTags(preview) => {
+                        let empty_prev = HashMap::new();
+                        let report = tags::execute(
+                            &storage,
+                            &preview.targets,
+                            preview.scan,
+                            &empty_prev,
+                            &backups_root,
+                            &worker_in_use,
+                            &token,
+                            |title, done, total| {
+                                update(&shared, |s| {
+                                    s.current = title.to_owned();
+                                    s.done = done;
+                                    s.total = total;
+                                });
+                            },
+                        );
+                        update(&shared, |s| {
+                            s.tag_write_preview = None;
+                            s.tag_write_report = Some(Arc::new(report));
+                            s.tag_writes_finished += 1;
+                        });
+                        Ok(())
+                    }
+                    Command::RetryTagWrite(scan, targets, previous_jobs) => {
+                        let report = tags::execute(
+                            &storage,
+                            &targets,
+                            scan,
+                            &previous_jobs,
+                            &backups_root,
+                            &worker_in_use,
+                            &token,
+                            |title, done, total| {
+                                update(&shared, |s| {
+                                    s.current = title.to_owned();
+                                    s.done = done;
+                                    s.total = total;
+                                });
+                            },
+                        );
+                        update(&shared, |s| {
+                            s.tag_write_preview = None;
+                            s.tag_write_report = Some(Arc::new(report));
+                            s.tag_writes_finished += 1;
+                        });
+                        Ok(())
+                    }
                     Command::Shutdown => unreachable!(),
                 };
                 if let Err(error) = result {
@@ -132,6 +213,7 @@ impl ScannerService {
             status,
             cancel,
             playing,
+            in_use,
             thread: Some(thread),
         };
         let _ = this.send(Command::Refresh);
@@ -144,18 +226,28 @@ impl ScannerService {
         }
         *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = CancelToken::new();
         status.busy = true;
-        status.cancellable = matches!(&command, Command::Start(..) | Command::Save(_));
+        status.cancellable = matches!(
+            &command,
+            Command::Start(..)
+                | Command::Save(_)
+                | Command::WriteTags(_)
+                | Command::RetryTagWrite(..)
+        );
         if matches!(&command, Command::Refresh | Command::Review(..)) {
             status.completed_scan = None;
         }
         if matches!(&command, Command::Review(..)) {
             status.preview = Arc::default();
+            status.tag_write_preview = None;
+            status.tag_write_report = None;
         }
         status.operation = match &command {
             Command::Refresh => "Refreshing library",
             Command::Review(..) => "Reviewing groups",
             Command::Start(..) => "Queued",
             Command::Save(_) => "Validating files",
+            Command::ReviewTagWrite(_) => "Reviewing FLAC tags",
+            Command::WriteTags(_) | Command::RetryTagWrite(..) => "Writing FLAC tags",
             Command::Shutdown => "Closing",
         }
         .into();
@@ -172,6 +264,14 @@ impl ScannerService {
         update(&self.status, |s| {
             s.preview = Arc::default();
             s.completed_scan = None;
+            s.tag_write_preview = None;
+            s.tag_write_report = None;
+        });
+    }
+    pub fn clear_tag_write(&self) {
+        update(&self.status, |s| {
+            s.tag_write_preview = None;
+            s.tag_write_report = None;
         });
     }
     pub fn cancel(&self) {
@@ -182,6 +282,9 @@ impl ScannerService {
     }
     pub fn set_playing(&self, playing: bool) {
         self.playing.store(playing, Ordering::Release);
+    }
+    pub fn set_in_use(&self, path: Option<PathBuf>) {
+        *self.in_use.lock().unwrap_or_else(|e| e.into_inner()) = path;
     }
     pub fn status(&self) -> Status {
         self.status
@@ -236,6 +339,19 @@ fn checkpoint(
         thread::sleep(Duration::from_millis(50));
     }
 }
+#[cfg(test)]
+pub(super) fn run_for_test(
+    storage: &Storage,
+    status: &Mutex<Status>,
+    cancel: &CancelToken,
+    playing: &AtomicBool,
+    groups: Vec<ReviewedGroup>,
+    mode: ScanMode,
+    method: PeakMethod,
+) -> Result<(), String> {
+    run(storage, status, cancel, playing, groups, mode, method)
+}
+
 fn run(
     storage: &Storage,
     status: &Mutex<Status>,

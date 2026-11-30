@@ -300,6 +300,7 @@ fn engine_playing(entry: QueueEntryId, title: &str) -> EngineSnapshot {
         path: Some(path),
         source: Some(source),
         output: None,
+        replaygain: None,
         underruns: 0,
         failure: None,
     }

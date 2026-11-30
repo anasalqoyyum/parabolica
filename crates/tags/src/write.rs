@@ -4,9 +4,11 @@
 //! original as it was and removes the temporary file. A write is refused when the file no longer
 //! matches the full-content signature recorded at review.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
 use parabolica_domain::files::{ContentDigest, FileSignature};
@@ -80,46 +82,82 @@ pub fn read_tags(path: &Path) -> Result<FileTags, TagError> {
     FileTags::from_metadata(&flac::read_metadata(&mut reader)?)
 }
 
-/// A verified temporary file and backup, waiting for [`Prepared::commit`].
+/// Process-wide per-path guard so concurrent tag writers serialize preparation through replacement.
 #[derive(Debug)]
-pub struct Prepared {
+pub(crate) struct PathReservation {
+    key: PathBuf,
+}
+
+impl Drop for PathReservation {
+    fn drop(&mut self) {
+        let (lock, ready) = path_reservations();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.key);
+        ready.notify_all();
+    }
+}
+
+fn path_reservations() -> &'static (Mutex<HashSet<PathBuf>>, Condvar) {
+    static RESERVATIONS: OnceLock<(Mutex<HashSet<PathBuf>>, Condvar)> = OnceLock::new();
+    RESERVATIONS.get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()))
+}
+
+pub(crate) fn reserve_path(path: &Path) -> PathReservation {
+    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (lock, ready) = path_reservations();
+    let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !active.insert(key.clone()) {
+        active = ready.wait(active).unwrap_or_else(|e| e.into_inner());
+    }
+    PathReservation { key }
+}
+
+#[derive(Debug)]
+struct PreparedInner {
     target: PathBuf,
     temp: PathBuf,
     backup: PathBuf,
     reviewed: FileSignature,
     digest: ContentDigest,
+    _reservation: PathReservation,
 }
+
+/// A verified temporary file and backup, waiting for [`Prepared::commit`].
+#[derive(Debug)]
+pub struct Prepared(Box<PreparedInner>);
 
 impl Prepared {
     pub fn backup(&self) -> &Path {
-        &self.backup
+        &self.0.backup
     }
 
     /// The content the target will have after the rename. Size and digest are final; the
     /// modification time is that of the temporary file.
     pub fn expected(&self) -> io::Result<FileSignature> {
-        let metadata = fs::metadata(&self.temp)?;
+        let metadata = fs::metadata(&self.0.temp)?;
         Ok(FileSignature {
             size_bytes: metadata.len(),
             modified_unix_nanos: modified_nanos(&metadata),
-            content_digest: Some(self.digest),
+            content_digest: Some(self.0.digest),
         })
     }
 
     /// Replace the target. Fails with [`WriteError::Changed`] if its size or modification time
     /// moved after preparation. On failure the backup is removed, since nothing was written.
     pub fn commit(self, hooks: &dyn Hooks) -> Result<FileSignature, WriteError> {
+        let inner = &self.0;
         let result = (|| {
             hooks
-                .at(Step::BeforeReplace, &self.target)
+                .at(Step::BeforeReplace, &inner.target)
                 .map_err(|error| failure(error, "Write failed"))?;
-            let current = fs::metadata(&self.target).map_err(|e| failure(e, "File unavailable"))?;
-            if current.len() != self.reviewed.size_bytes
-                || modified_nanos(&current) != self.reviewed.modified_unix_nanos
+            let current =
+                fs::metadata(&inner.target).map_err(|e| failure(e, "File unavailable"))?;
+            if current.len() != inner.reviewed.size_bytes
+                || modified_nanos(&current) != inner.reviewed.modified_unix_nanos
             {
                 return Err(WriteError::Changed);
             }
-            fs::rename(&self.temp, &self.target).map_err(|error| {
+            fs::rename(&inner.temp, &inner.target).map_err(|error| {
                 // Windows refuses to replace a file another process has open without
                 // delete sharing. The temporary file in the same folder was writable, so this
                 // is not a permissions problem.
@@ -129,25 +167,26 @@ impl Prepared {
                     failure(error, "Replace failed")
                 }
             })?;
-            sync_parent(&self.target);
-            let written = fs::metadata(&self.target).map_err(|e| failure(e, "File unavailable"))?;
+            sync_parent(&inner.target);
+            let written =
+                fs::metadata(&inner.target).map_err(|e| failure(e, "File unavailable"))?;
             Ok(FileSignature {
                 size_bytes: written.len(),
                 modified_unix_nanos: modified_nanos(&written),
-                content_digest: Some(self.digest),
+                content_digest: Some(inner.digest),
             })
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&self.temp);
-            let _ = fs::remove_file(&self.backup);
+            let _ = fs::remove_file(&inner.temp);
+            let _ = fs::remove_file(&inner.backup);
         }
         result
     }
 
     /// Remove the temporary file and backup without touching the target.
     pub fn abandon(self) {
-        let _ = fs::remove_file(&self.temp);
-        let _ = fs::remove_file(&self.backup);
+        let _ = fs::remove_file(&self.0.temp);
+        let _ = fs::remove_file(&self.0.backup);
     }
 }
 
@@ -175,6 +214,7 @@ pub fn prepare(
             "The reviewed signature has no content digest".into(),
         ));
     };
+    let mut reservation = Some(reserve_path(target));
     let metadata = fs::metadata(target).map_err(|e| failure(e, "File unavailable"))?;
     if metadata.permissions().readonly() {
         return Err(WriteError::Failed("File is read-only".into()));
@@ -199,13 +239,14 @@ pub fn prepare(
         {
             return Err(WriteError::Failed("Backup is incomplete".into()));
         }
-        Ok(Preparation::Ready(Prepared {
+        Ok(Preparation::Ready(Prepared(Box::new(PreparedInner {
             target: target.to_owned(),
             temp: temp.to_owned(),
             backup: backup.to_owned(),
             reviewed: reviewed.clone(),
             digest,
-        }))
+            _reservation: reservation.take().expect("path reservation held"),
+        }))))
     });
     if !matches!(result, Ok(Preparation::Ready(_))) {
         let _ = fs::remove_file(temp);
@@ -388,6 +429,7 @@ pub fn restore(
     written: &FileSignature,
     temp: &Path,
 ) -> Result<FileSignature, WriteError> {
+    let _reservation = reserve_path(target);
     let current = fingerprint(target).map_err(|e| failure(e, "File unavailable"))?;
     if current.size_bytes != written.size_bytes || current.content_digest != written.content_digest
     {

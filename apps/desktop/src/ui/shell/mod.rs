@@ -61,6 +61,7 @@ pub struct Shell {
     storage_error: Option<SharedString>,
     player: Entity<Player>,
     listening_device: Entity<crate::ui::listening_device::ListeningDevice>,
+    replaygain_settings: Entity<crate::ui::replaygain::playback::ReplayGainSettingsView>,
     library: Entity<LibraryView>,
     scanner: Entity<crate::ui::replaygain::scanner::Scanner>,
     queue: Entity<crate::ui::queue::QueueView>,
@@ -80,6 +81,9 @@ impl Shell {
         let player = cx.new(Player::new);
         let listening_device =
             cx.new(|cx| crate::ui::listening_device::ListeningDevice::new(player.clone(), cx));
+        let replaygain_settings = cx.new(|cx| {
+            crate::ui::replaygain::playback::ReplayGainSettingsView::new(player.clone(), cx)
+        });
         let commands = player.read(cx).queue();
         let queue = cx.new(|cx| crate::ui::queue::QueueView::new(commands.clone(), cx));
         let playlists = cx.new(|cx| crate::ui::playlists::PlaylistsView::new(commands, window, cx));
@@ -142,6 +146,7 @@ impl Shell {
             storage_error,
             player,
             listening_device,
+            replaygain_settings,
             library,
             scanner,
             queue,
@@ -436,6 +441,9 @@ impl Shell {
                     SettingsSection::Appearance => AppearanceSettings.into_any_element(),
                     SettingsSection::Playback => {
                         crate::ui::system_media::SystemMediaSettings.into_any_element()
+                    }
+                    SettingsSection::ReplayGain => {
+                        self.replaygain_settings.clone().into_any_element()
                     }
                     _ => not_available(cx),
                 }),

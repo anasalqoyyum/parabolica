@@ -138,6 +138,190 @@ impl AppliedGain {
     }
 }
 
+/// Which analysis source ReplayGain playback reads. Playback never silently falls back between
+/// sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnalysisSource {
+    #[default]
+    AppLibrary,
+    FileTags,
+}
+
+/// Peak protection applied alongside ReplayGain playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PeakProtection {
+    /// No peak attenuation; positive gain that exceeds the ceiling reports a clipping risk.
+    Off,
+    /// Attenuate requested gain so the measured peak (album peak in album mode) stays at or below
+    /// the configured ceiling.
+    #[default]
+    PreventClipping,
+    /// Peak-aware attenuation plus a 4x oversampled true-peak ceiling safeguard.
+    TruePeak,
+}
+
+/// How the peak value used for playback protection was obtained.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeakProvenance {
+    Sample,
+    TruePeak,
+    /// Conventional `REPLAYGAIN_*_PEAK` file tag, which does not record sample vs true peak.
+    FileTag,
+}
+
+impl From<PeakMethod> for PeakProvenance {
+    fn from(method: PeakMethod) -> Self {
+        match method {
+            PeakMethod::Sample => Self::Sample,
+            PeakMethod::TruePeak => Self::TruePeak,
+        }
+    }
+}
+
+/// Persisted ReplayGain playback settings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReplayGainSettings {
+    pub mode: ReplayGainMode,
+    pub source: AnalysisSource,
+    pub preamp_with_rg: Decibels,
+    pub preamp_without_rg: Decibels,
+    pub peak_protection: PeakProtection,
+    pub ceiling_dbfs: Decibels,
+}
+
+impl ReplayGainSettings {
+    pub const PREAMP_MIN_DB: f32 = -15.0;
+    pub const PREAMP_MAX_DB: f32 = 15.0;
+    pub const CEILING_MIN_DB: f32 = -6.0;
+    pub const CEILING_MAX_DB: f32 = 0.0;
+
+    pub fn clamp_preamp(db: f32) -> Decibels {
+        let clamped = if db.is_finite() {
+            db.clamp(Self::PREAMP_MIN_DB, Self::PREAMP_MAX_DB)
+        } else {
+            0.0
+        };
+        Decibels(clamped)
+    }
+
+    pub fn clamp_ceiling(db: f32) -> Decibels {
+        let clamped = if db.is_finite() {
+            db.clamp(Self::CEILING_MIN_DB, Self::CEILING_MAX_DB)
+        } else {
+            0.0
+        };
+        Decibels(clamped)
+    }
+}
+
+impl Default for ReplayGainSettings {
+    fn default() -> Self {
+        Self {
+            mode: ReplayGainMode::Off,
+            source: AnalysisSource::AppLibrary,
+            preamp_with_rg: Decibels::ZERO,
+            preamp_without_rg: Decibels::ZERO,
+            peak_protection: PeakProtection::PreventClipping,
+            ceiling_dbfs: Decibels::ZERO,
+        }
+    }
+}
+
+/// Resolution outcome for one item's ReplayGain source data.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GainSourceStatus {
+    Bypassed,
+    Measured {
+        measurement: GainMeasurement,
+        peak_provenance: PeakProvenance,
+    },
+    /// No analysis exists in the selected source for the effective mode.
+    NotScanned,
+    /// The selected source's analysis is stale (file changed, album regrouped, or old analyzer).
+    Stale {
+        reason: String,
+    },
+    /// The item was measured or tagged, but has no usable gain (for example silence or malformed
+    /// tags).
+    Unavailable {
+        reason: String,
+    },
+}
+
+/// Complete ReplayGain state resolved for one playable entry, carried in engine snapshots for UI
+/// and signal-path reporting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedReplayGain {
+    pub configured_mode: ReplayGainMode,
+    pub effective_mode: EffectiveGainMode,
+    pub context: PlaybackContext,
+    pub source: AnalysisSource,
+    pub status: GainSourceStatus,
+    pub preamp: Decibels,
+    pub protection: PeakProtection,
+    pub ceiling_dbfs: Decibels,
+    pub gain: AppliedGain,
+    pub peak: Option<LinearPeak>,
+    pub peak_provenance: Option<PeakProvenance>,
+    pub peak_missing: bool,
+    pub clipping_risk: bool,
+    pub true_peak_limiter: bool,
+}
+
+impl ResolvedReplayGain {
+    pub fn bypassed(context: PlaybackContext, settings: ReplayGainSettings) -> Self {
+        Self {
+            configured_mode: settings.mode,
+            effective_mode: EffectiveGainMode::Off,
+            context,
+            source: settings.source,
+            status: GainSourceStatus::Bypassed,
+            preamp: Decibels::ZERO,
+            protection: settings.peak_protection,
+            ceiling_dbfs: settings.ceiling_dbfs,
+            gain: AppliedGain::UNITY,
+            peak: None,
+            peak_provenance: None,
+            peak_missing: false,
+            clipping_risk: false,
+            true_peak_limiter: false,
+        }
+    }
+
+    pub fn linear_gain(&self) -> f64 {
+        let db = f64::from(self.gain.applied.get());
+        if db == 0.0 {
+            1.0
+        } else {
+            10_f64.powf(db / 20.0)
+        }
+    }
+
+    pub fn ceiling_linear(&self) -> f64 {
+        let db = f64::from(self.ceiling_dbfs.get());
+        if db == 0.0 {
+            1.0
+        } else {
+            10_f64.powf(db / 20.0)
+        }
+    }
+
+    pub fn to_gain_selection(&self) -> GainSelection {
+        match &self.status {
+            GainSourceStatus::Bypassed => GainSelection::Bypassed,
+            GainSourceStatus::Measured { measurement, .. } => GainSelection::Measured {
+                mode: self.effective_mode,
+                measurement: *measurement,
+            },
+            GainSourceStatus::NotScanned
+            | GainSourceStatus::Stale { .. }
+            | GainSourceStatus::Unavailable { .. } => GainSelection::NotScanned {
+                mode: self.effective_mode,
+            },
+        }
+    }
+}
+
 /// App volume as linear amplitude in `[0, 1]`. Separate from Windows and hardware volume.
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
 pub struct Volume(f32);

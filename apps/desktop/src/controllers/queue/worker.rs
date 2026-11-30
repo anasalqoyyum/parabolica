@@ -12,6 +12,7 @@ use parabolica_audio::engine::{
 use parabolica_audio::transitions::PlaybackSequence;
 use parabolica_domain::control::Generation;
 use parabolica_domain::dispatch::coalesce;
+use parabolica_domain::gain::{ReplayGainMode, ReplayGainSettings};
 use parabolica_domain::ids::{MediaFileId, QueueEntryId};
 use parabolica_domain::playback::{PositionStamp, TransportState};
 use parabolica_domain::queue::{
@@ -27,10 +28,12 @@ use parabolica_storage::session::{
 use parabolica_storage::{Storage, StorageError};
 
 use crate::ui::listening_device::preferences::SavedOutput;
+use crate::ui::replaygain::playback::preferences::SavedReplayGain;
 
 use super::{
     Command, EnqueueMode, HistoryView, PlaylistEntryView, PlaylistView, QueueEntryView,
     QueueSnapshot, SourceView,
+    replaygain::{self, ReplayGainResolver, ResolveJob, ResolveResult, ResolveTarget},
 };
 
 pub(super) struct Worker {
@@ -63,6 +66,11 @@ pub(super) struct Worker {
     likes: Vec<PlayableSource>,
     view: QueueSnapshot,
     checkpoint_at: Instant,
+    rg_resolver: ReplayGainResolver,
+    rg_request_id: u64,
+    pending_rg_start_paused: Option<bool>,
+    pending_rg_live_update: bool,
+    current_resolved_gain: Option<(QueueEntryId, parabolica_domain::gain::ResolvedReplayGain)>,
 }
 
 impl Worker {
@@ -73,6 +81,7 @@ impl Worker {
         events: mpsc::Sender<EngineEvent>,
         latest: Arc<RwLock<Arc<QueueSnapshot>>>,
     ) -> Self {
+        let rg_resolver = ReplayGainResolver::start(storage.clone());
         Self {
             storage,
             output_ready: true,
@@ -103,6 +112,11 @@ impl Worker {
             likes: Vec::new(),
             view: QueueSnapshot::default(),
             checkpoint_at: Instant::now(),
+            rg_resolver,
+            rg_request_id: 0,
+            pending_rg_start_paused: None,
+            pending_rg_live_update: false,
+            current_resolved_gain: None,
         }
     }
 
@@ -117,6 +131,9 @@ impl Worker {
         self.publish();
         loop {
             if shutdown.load(Ordering::Acquire) {
+                self.rg_resolver.cancel();
+                self.pending_rg_start_paused = None;
+                self.pending_rg_live_update = false;
                 while let Ok(command) = commands.try_recv() {
                     self.capture_position();
                     if let Err(error) = self.command(command) {
@@ -129,7 +146,7 @@ impl Worker {
                 self.refresh_outputs();
                 self.publish();
             }
-            let busy = self.drain_engine();
+            let busy = self.drain_engine() || self.drain_replaygain();
             if self.checkpoint_at.elapsed() >= Duration::from_millis(500) {
                 self.capture_position();
                 self.checkpoint();
@@ -238,6 +255,16 @@ impl Worker {
                     self.view.output_settings_error = Some(format!(
                         "Saved output could not be read: {error}. Choose an output before playing."
                     ))
+                }
+            }
+            match storage.preference::<SavedReplayGain>() {
+                Ok(Some(saved)) => self.view.replaygain_settings = saved.0,
+                Ok(None) => {}
+                Err(error) => {
+                    self.view.replaygain_settings = ReplayGainSettings::default();
+                    self.view.replaygain_settings_error = Some(format!(
+                        "Saved ReplayGain settings could not be read: {error}. ReplayGain is Off."
+                    ));
                 }
             }
         }
@@ -386,6 +413,9 @@ impl Worker {
             Command::Pause => {
                 self.paused = true;
                 self.stamp = None;
+                if self.pending_rg_start_paused.is_some() {
+                    self.pending_rg_start_paused = Some(true);
+                }
                 if self.queue.current().is_some() {
                     self.transport = TransportState::Paused;
                 }
@@ -394,7 +424,11 @@ impl Worker {
             Command::Resume => {
                 self.require_output_selection()?;
                 self.refresh_outputs();
-                if let Some(entry) = self.queue.current()
+                if self.pending_rg_start_paused.is_some() {
+                    self.pending_rg_start_paused = Some(false);
+                    self.paused = false;
+                    self.transport = TransportState::Loading;
+                } else if let Some(entry) = self.queue.current()
                     && self.engine_current == Some(entry)
                     && !self.is_unavailable(entry)
                 {
@@ -427,6 +461,55 @@ impl Worker {
                 }
             }
             Command::Volume(volume) => self.engine.set_volume(volume),
+            Command::UpdateReplayGain(update) => {
+                let mut settings = self.view.replaygain_settings;
+                (update.0)(&mut settings);
+                if let Some(storage) = &self.storage
+                    && let Err(error) = storage.save_preference(&SavedReplayGain(settings))
+                {
+                    self.view.replaygain_settings_error = Some(format!(
+                        "Can't save ReplayGain settings; settings unchanged: {error}"
+                    ));
+                    return Err(error);
+                }
+                self.view.replaygain_settings = settings;
+                self.view.replaygain_settings_error = None;
+                self.view.replaygain_context =
+                    replaygain::playback_context(self.storage.as_ref(), &self.queue);
+                if let Some(entry) = self.queue.current()
+                    && !self.is_unavailable(entry)
+                {
+                    if let Some(paused) = self.pending_rg_start_paused {
+                        self.select_current(paused)?;
+                    } else if settings.mode == ReplayGainMode::Off {
+                        let (entries, _) = self.resolve_sequence_entries(entry)?;
+                        let bypassed: HashMap<_, _> = entries
+                            .iter()
+                            .map(|(id, _)| {
+                                (
+                                    *id,
+                                    parabolica_domain::gain::ResolvedReplayGain::bypassed(
+                                        self.view.replaygain_context,
+                                        settings,
+                                    ),
+                                )
+                            })
+                            .collect();
+                        self.current_resolved_gain =
+                            bypassed.get(&entry).cloned().map(|g| (entry, g));
+                        self.pending_rg_live_update = false;
+                        self.engine.update_replaygain(bypassed);
+                        self.fence(true);
+                        self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
+                    } else {
+                        let (entries, _) = self.resolve_sequence_entries(entry)?;
+                        self.submit_rg_job(entries, ResolveTarget::LiveUpdate, false);
+                    }
+                } else {
+                    self.pending_rg_live_update = false;
+                    self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
+                }
+            }
             Command::RefreshOutputs => {
                 self.refresh_outputs();
                 self.engine.inspect_output();
@@ -434,6 +517,12 @@ impl Worker {
             Command::DriverPanel => {
                 self.paused = true;
                 self.stamp = None;
+                if self.pending_rg_start_paused.is_some() {
+                    self.pending_rg_start_paused = Some(true);
+                    if self.queue.current().is_some() {
+                        self.transport = TransportState::Paused;
+                    }
+                }
                 self.engine.driver_panel();
                 self.fence(true);
             }
@@ -461,6 +550,12 @@ impl Worker {
                 self.view.output_settings_error = None;
                 self.paused = true;
                 self.stamp = None;
+                if self.pending_rg_start_paused.is_some() {
+                    self.pending_rg_start_paused = Some(true);
+                    if self.queue.current().is_some() {
+                        self.transport = TransportState::Paused;
+                    }
+                }
                 self.view.asio_capabilities = None;
                 self.view.asio_error = None;
                 self.engine.select_output(selection);
@@ -535,6 +630,40 @@ impl Worker {
             Command::Refresh => {
                 self.refresh_library()?;
                 self.refresh_queue_sources()?;
+                self.view.replaygain_context =
+                    replaygain::playback_context(self.storage.as_ref(), &self.queue);
+                if let Some(entry) = self.queue.current()
+                    && !self.is_unavailable(entry)
+                {
+                    if let Some(paused) = self.pending_rg_start_paused {
+                        let (entries, repeat) = self.resolve_sequence_entries(entry)?;
+                        let sequence = PlaybackSequence::new(entries.clone(), repeat)
+                            .map_err(|error| StorageError::Conflict(error.to_string()))?
+                            .with_require_resolved_gains(
+                                self.view.replaygain_settings.mode != ReplayGainMode::Off,
+                            );
+                        self.submit_rg_job(
+                            entries,
+                            ResolveTarget::Start {
+                                paused,
+                                sequence,
+                                selected: entry,
+                            },
+                            true,
+                        );
+                    } else if self.view.replaygain_settings.mode == ReplayGainMode::Off {
+                        self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, true);
+                    } else if let Ok((entries, _)) = self.resolve_sequence_entries(entry) {
+                        let target = if self.pending_rg_live_update {
+                            ResolveTarget::LiveUpdate
+                        } else {
+                            ResolveTarget::PendingOnly
+                        };
+                        self.submit_rg_job(entries, target, true);
+                    }
+                } else {
+                    self.view.replaygain_comparison = None;
+                }
             }
         }
         Ok(())
@@ -589,9 +718,17 @@ impl Worker {
         self.require_output_selection()?;
         self.paused = paused;
         self.stamp = None;
+        self.pending_rg_start_paused = None;
+        self.pending_rg_live_update = false;
+        self.rg_request_id = self.rg_request_id.wrapping_add(1);
+        self.rg_resolver.cancel();
         let Some(entry) = self.queue.current() else {
             self.position = Duration::ZERO;
             self.transport = TransportState::Stopped;
+            self.view.replaygain_context =
+                replaygain::playback_context(self.storage.as_ref(), &self.queue);
+            self.view.replaygain_comparison = None;
+            self.current_resolved_gain = None;
             self.stop_engine();
             return Ok(());
         };
@@ -602,38 +739,124 @@ impl Worker {
                 .unavailable
                 .get(&entry)
                 .map(|entry| entry.reason.clone());
+            self.view.replaygain_context =
+                replaygain::playback_context(self.storage.as_ref(), &self.queue);
+            self.current_resolved_gain = None;
+            self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
             self.stop_engine();
             return Ok(());
         }
-        let sequence = self.sequence(entry)?;
+        let (entries, repeat) = self.resolve_sequence_entries(entry)?;
+        let context = replaygain::playback_context(self.storage.as_ref(), &self.queue);
+        self.view.replaygain_context = context;
+        let sequence = PlaybackSequence::new(entries.clone(), repeat)
+            .map_err(|error| StorageError::Conflict(error.to_string()))?
+            .with_require_resolved_gains(self.view.replaygain_settings.mode != ReplayGainMode::Off);
         self.transport = if paused {
             TransportState::Paused
         } else {
             TransportState::Loading
         };
         self.pending_start = Some(entry);
-        self.engine
-            .start_sequence(sequence, entry, self.position, paused)
-            .map_err(|error| StorageError::Conflict(error.to_string()))?;
-        self.fence(false);
+        if self.view.replaygain_settings.mode == ReplayGainMode::Off {
+            let bypassed: HashMap<_, _> = entries
+                .iter()
+                .map(|(id, _)| {
+                    (
+                        *id,
+                        parabolica_domain::gain::ResolvedReplayGain::bypassed(
+                            context,
+                            self.view.replaygain_settings,
+                        ),
+                    )
+                })
+                .collect();
+            self.current_resolved_gain = bypassed.get(&entry).cloned().map(|g| (entry, g));
+            self.engine
+                .start_sequence(sequence.with_gains(bypassed), entry, self.position, paused)
+                .map_err(|error| StorageError::Conflict(error.to_string()))?;
+            self.fence(false);
+            self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
+        } else {
+            // Stop and invalidate any previous engine sequence immediately so its boundary or
+            // snapshot events cannot supersede this pending start while ReplayGain verifies files.
+            self.generation_floor = self.generation.map_or(1, |generation| generation.get() + 1);
+            self.pending_end = false;
+            self.stamp = None;
+            self.engine.stop();
+            self.pending_rg_start_paused = Some(paused);
+            self.submit_rg_job(
+                entries,
+                ResolveTarget::Start {
+                    paused,
+                    sequence,
+                    selected: entry,
+                },
+                false,
+            );
+        }
         Ok(())
     }
 
     fn sync_sequence(&mut self) -> Result<(), StorageError> {
         self.refresh_queue_sources()?;
         let Some(entry) = self.queue.current() else {
+            self.view.replaygain_context =
+                replaygain::playback_context(self.storage.as_ref(), &self.queue);
+            self.view.replaygain_comparison = None;
+            self.current_resolved_gain = None;
             return Ok(());
         };
+        if let Some(paused) = self.pending_rg_start_paused {
+            return self.select_current(paused);
+        }
         if self.engine_current != Some(entry) || self.is_unavailable(entry) {
             return self.select_current(self.paused);
         }
-        let sequence = self.sequence(entry)?;
+        let previous_context = self.view.replaygain_context;
+        let (entries, repeat) = self.resolve_sequence_entries(entry)?;
+        let context = replaygain::playback_context(self.storage.as_ref(), &self.queue);
+        self.view.replaygain_context = context;
+        let mut gains = HashMap::new();
+        if self.view.replaygain_settings.mode == ReplayGainMode::Off {
+            for (id, _) in &entries {
+                gains.insert(
+                    *id,
+                    parabolica_domain::gain::ResolvedReplayGain::bypassed(
+                        context,
+                        self.view.replaygain_settings,
+                    ),
+                );
+            }
+        } else if let Some((cached_entry, cached_gain)) = &self.current_resolved_gain
+            && *cached_entry == entry
+        {
+            gains.insert(entry, cached_gain.clone());
+        }
+        let sequence = PlaybackSequence::new(entries.clone(), repeat)
+            .map_err(|error| StorageError::Conflict(error.to_string()))?
+            .with_require_resolved_gains(self.view.replaygain_settings.mode != ReplayGainMode::Off)
+            .with_gains(gains);
         self.engine.update_sequence(sequence);
         self.fence(true);
+        if self.view.replaygain_settings.mode == ReplayGainMode::Off {
+            self.pending_rg_live_update = false;
+            self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
+        } else if self.pending_rg_live_update
+            || (self.view.replaygain_settings.mode == ReplayGainMode::Auto
+                && context != previous_context)
+        {
+            self.submit_rg_job(entries, ResolveTarget::LiveUpdate, false);
+        } else {
+            self.submit_rg_job(entries, ResolveTarget::PendingOnly, false);
+        }
         Ok(())
     }
 
-    fn sequence(&self, selected: QueueEntryId) -> Result<PlaybackSequence, StorageError> {
+    fn resolve_sequence_entries(
+        &self,
+        selected: QueueEntryId,
+    ) -> Result<(Vec<(QueueEntryId, ResolvedSource)>, RepeatMode), StorageError> {
         let mut order = self.queue.effective_order();
         let any_unavailable = order.iter().any(|id| self.is_unavailable(*id));
         let repeat = if any_unavailable {
@@ -681,8 +904,133 @@ impl Worker {
                 Ok((id, resolved))
             })
             .collect::<Result<Vec<_>, StorageError>>()?;
-        PlaybackSequence::new(entries, repeat)
-            .map_err(|error| StorageError::Conflict(error.to_string()))
+        Ok((entries, repeat))
+    }
+
+    fn current_local_file(&self) -> Option<(QueueEntryId, MediaFileId, PathBuf)> {
+        let current = self.queue.current()?;
+        let entry = self
+            .queue
+            .entries()
+            .iter()
+            .find(|entry| entry.id == current)?;
+        let PlayableSource::LocalFile(file) = entry.source else {
+            return None;
+        };
+        let path = self
+            .catalog
+            .get(&entry.source)
+            .and_then(|details| details.path.clone())?;
+        Some((current, file, path))
+    }
+
+    fn submit_rg_job(
+        &mut self,
+        entries: Vec<(QueueEntryId, ResolvedSource)>,
+        target: ResolveTarget,
+        invalidate_cache: bool,
+    ) {
+        self.rg_request_id = self.rg_request_id.wrapping_add(1);
+        let id = self.rg_request_id;
+        if matches!(target, ResolveTarget::LiveUpdate) {
+            self.pending_rg_live_update = true;
+        } else if matches!(target, ResolveTarget::Start { .. }) {
+            self.pending_rg_live_update = false;
+        }
+        let current = self.current_local_file();
+        if current.is_none() && matches!(target, ResolveTarget::ComparisonOnly) {
+            self.view.replaygain_comparison = None;
+            return;
+        }
+        self.rg_resolver.submit(ResolveJob {
+            id,
+            current,
+            entries,
+            settings: self.view.replaygain_settings,
+            context: self.view.replaygain_context,
+            target,
+            invalidate_cache,
+        });
+    }
+
+    fn drain_replaygain(&mut self) -> bool {
+        let mut received = false;
+        while let Some(result) = self.rg_resolver.try_recv() {
+            received = true;
+            match result {
+                ResolveResult::Comparison { id, comparison } => {
+                    if id == self.rg_request_id {
+                        self.view.replaygain_comparison = comparison;
+                        self.publish();
+                    }
+                }
+                ResolveResult::Immediate {
+                    id,
+                    target,
+                    gains,
+                    comparison,
+                } => {
+                    if id != self.rg_request_id {
+                        continue;
+                    }
+                    self.view.replaygain_comparison = comparison;
+                    match target {
+                        ResolveTarget::Start {
+                            paused,
+                            mut sequence,
+                            selected,
+                        } => {
+                            let paused = self.pending_rg_start_paused.take().unwrap_or(paused);
+                            if self.queue.current() != Some(selected)
+                                || self.is_unavailable(selected)
+                            {
+                                self.publish();
+                                continue;
+                            }
+                            self.current_resolved_gain =
+                                gains.get(&selected).cloned().map(|g| (selected, g));
+                            sequence.merge_gains(gains);
+                            self.pending_start = Some(selected);
+                            match self.engine.start_sequence(
+                                sequence,
+                                selected,
+                                self.position,
+                                paused,
+                            ) {
+                                Ok(()) => self.fence(false),
+                                Err(error) => self.view.error = Some(error.to_string()),
+                            }
+                            self.publish();
+                        }
+                        ResolveTarget::LiveUpdate => {
+                            self.pending_rg_live_update = false;
+                            if let Some(current) = self.queue.current() {
+                                self.current_resolved_gain =
+                                    gains.get(&current).cloned().map(|g| (current, g));
+                            }
+                            self.engine.update_replaygain(gains);
+                            self.fence(true);
+                            self.publish();
+                        }
+                        ResolveTarget::PendingOnly => {
+                            if !gains.is_empty() {
+                                self.engine.update_pending_replaygain(gains);
+                            }
+                            self.publish();
+                        }
+                        ResolveTarget::ComparisonOnly => {
+                            self.publish();
+                        }
+                    }
+                }
+                ResolveResult::Pending { id, gains } => {
+                    if id == self.rg_request_id && !gains.is_empty() {
+                        self.engine.update_pending_replaygain(gains);
+                    }
+                }
+            }
+        }
+        received
     }
 
     fn navigate(&mut self, automatic: bool) -> Result<(), StorageError> {
@@ -912,6 +1260,7 @@ impl Worker {
             EngineEvent::Snapshot(snapshot) => self.engine_snapshot(&snapshot.state),
             EngineEvent::Position(stamp)
                 if self.awaiting_engine.is_none()
+                    && self.pending_rg_start_paused.is_none()
                     && self.engine_current == self.queue.current()
                     && self.queue.current().is_some() =>
             {
@@ -923,7 +1272,9 @@ impl Worker {
                 from,
                 to,
                 ..
-            } if generation.get() >= self.generation_floor => {
+            } if self.pending_rg_start_paused.is_none()
+                && generation.get() >= self.generation_floor =>
+            {
                 if let Some(to) = to {
                     if self.queue.entries().iter().any(|entry| entry.id == *to) {
                         if from.is_some() {
@@ -941,7 +1292,8 @@ impl Worker {
             }
             EngineEvent::SourceFormatChanged {
                 generation, entry, ..
-            } if generation.get() >= self.generation_floor
+            } if self.pending_rg_start_paused.is_none()
+                && generation.get() >= self.generation_floor
                 && self.queue.current() != Some(*entry)
                 && self
                     .queue
@@ -961,7 +1313,10 @@ impl Worker {
 
     fn engine_snapshot(&mut self, snapshot: &EngineSnapshot) {
         let generation = snapshot.playback.generation;
-        if self.awaiting_engine.is_some() || generation.get() < self.generation_floor {
+        if self.awaiting_engine.is_some()
+            || self.pending_rg_start_paused.is_some()
+            || generation.get() < self.generation_floor
+        {
             return;
         }
         if self.generation.is_some_and(|current| generation < current) {
@@ -1041,6 +1396,9 @@ impl Worker {
                 self.capture_position();
             }
         }
+        if let (Some(current), Some(rg)) = (snapshot.playback.current, &snapshot.replaygain) {
+            self.current_resolved_gain = Some((current, rg.clone()));
+        }
         if snapshot.playback.transport == TransportState::Playing
             && let Some(entry) = self.pending_start.take()
         {
@@ -1071,6 +1429,17 @@ impl Worker {
             if let Some(state) = self.unavailable.get_mut(&id) {
                 state.reason.clear();
             }
+        }
+        if self.view.replaygain_settings.mode == ReplayGainMode::Off {
+            self.pending_rg_live_update = false;
+            self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
+        } else if let Ok((entries, _)) = self.resolve_sequence_entries(id) {
+            let target = if self.pending_rg_live_update {
+                ResolveTarget::LiveUpdate
+            } else {
+                ResolveTarget::PendingOnly
+            };
+            self.submit_rg_job(entries, target, false);
         }
         self.checkpoint_pending = true;
     }
@@ -1217,6 +1586,7 @@ mod event_tests {
             path: None,
             source: None,
             output: None,
+            replaygain: None,
             underruns: 0,
             failure: None,
         }

@@ -2,6 +2,7 @@
 
 mod grouping;
 mod service;
+mod tags;
 #[cfg(test)]
 mod tests;
 
@@ -19,12 +20,15 @@ use gpui_kit::{
 use parabolica_domain::{
     gain::PeakMethod,
     ids::{JobId, MediaFileId, ReleaseId},
+    playback::TransportState,
 };
+use parabolica_replaygain::tag_mapping::ReplayGainTags;
 use parabolica_storage::replaygain::{ScanMode, ScanState};
 use service::{Command, ScannerService, Status};
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
+use tags::{TagWriteOutcomeKind, TagWritePreview, TagWriteReport, TagWriteTargetStatus};
 
 pub struct Scanner {
     service: Option<Arc<ScannerService>>,
@@ -38,6 +42,8 @@ pub struct Scanner {
     showing: Option<JobId>,
     revision: u64,
     library_revision: u64,
+    saves_finished: u64,
+    tag_writes_finished: u64,
     _poll: Task<()>,
 }
 impl Scanner {
@@ -55,7 +61,13 @@ impl Scanner {
                         let Some(service) = &this.service else {
                             return;
                         };
-                        service.set_playing(this.player.read(cx).is_playing());
+                        let player = this.player.read(cx);
+                        service.set_playing(player.is_playing());
+                        let open = player
+                            .output_snapshot()
+                            .filter(|s| s.playback.transport != TransportState::Stopped)
+                            .and_then(|s| s.path.clone());
+                        service.set_in_use(open);
                         let status = service.status();
                         let library_revision = crate::ui::library::revision(cx);
                         if library_revision != this.library_revision && !status.busy {
@@ -66,6 +78,13 @@ impl Scanner {
                         }
                         if this.revision != status.revision {
                             this.revision = status.revision;
+                            if status.saves_finished != this.saves_finished
+                                || status.tag_writes_finished != this.tag_writes_finished
+                            {
+                                this.saves_finished = status.saves_finished;
+                                this.tag_writes_finished = status.tag_writes_finished;
+                                this.player.read(cx).queue().refresh();
+                            }
                             if this.status.busy && !status.busy && status.completed_scan.is_some() {
                                 this.showing = status.completed_scan;
                             }
@@ -103,6 +122,8 @@ impl Scanner {
             showing: None,
             revision: 0,
             library_revision: 0,
+            saves_finished: 0,
+            tag_writes_finished: 0,
             _poll: poll,
         }
     }
@@ -518,7 +539,31 @@ impl Scanner {
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.send(Command::Save(id), cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("scanner-review-tags")
+                            .label("Write tags to FLAC files")
+                            .disabled(self.status.busy || record.state != ScanState::Ready)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(Command::ReviewTagWrite(id), cx)
+                            })),
                     ),
+            )
+            .when_some(
+                self.status
+                    .tag_write_preview
+                    .as_ref()
+                    .filter(|p| p.scan == id)
+                    .cloned(),
+                |panel, preview| panel.child(self.render_tag_write_preview(preview, cx)),
+            )
+            .when_some(
+                self.status
+                    .tag_write_report
+                    .as_ref()
+                    .filter(|r| r.scan == id)
+                    .cloned(),
+                |panel, report| panel.child(self.render_tag_write_report(report, cx)),
             )
             .child(
                 label(
@@ -610,6 +655,164 @@ impl Scanner {
                         .into_any_element()
                     }))
             }))
+            .into_any_element()
+    }
+
+    fn render_tag_write_preview(
+        &self,
+        preview: Arc<TagWritePreview>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let writable = preview.writable_count();
+        let unchanged = preview.unchanged_count();
+        let skipped = preview.skipped_count();
+        let preview_for_write = preview.clone();
+
+        v_flex()
+            .id("scanner-tag-write-preview")
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                label(
+                    "tag-write-preview-heading",
+                    format!(
+                        "Review FLAC ReplayGain tag write · {} · {} · {writable} to write · {unchanged} unchanged · {skipped} skipped",
+                        if preview.include_album {
+                            "Track and album tags"
+                        } else {
+                            "Track tags only"
+                        },
+                        peak_label(preview.peak_method),
+                    ),
+                )
+                .font_semibold(),
+            )
+            .child(
+                label(
+                    "tag-write-preview-note",
+                    "Writes conventional REPLAYGAIN_* Vorbis comments through verified backup-and-replace. Playback mode stays unchanged.".into(),
+                )
+                .text_xs()
+                .text_color(cx.theme().muted_foreground),
+            )
+            .children(preview.targets.iter().map(|target| {
+                let detail = match &target.status {
+                    TagWriteTargetStatus::Ready => format!(
+                        "Current: {} -> Proposed: {}",
+                        target
+                            .current
+                            .as_ref()
+                            .map(format_rg_tags)
+                            .unwrap_or_else(|| "None".into()),
+                        format_rg_tags(&target.proposed)
+                    ),
+                    TagWriteTargetStatus::Unchanged => "Already matches proposed tags".into(),
+                    TagWriteTargetStatus::Skipped(reason) => format!("Skipped: {reason}"),
+                };
+                label(
+                    SharedString::from(format!("tag-write-target-{}", target.file)),
+                    format!("{} · {detail}", target.title),
+                )
+                .text_xs()
+                .into_any_element()
+            }))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("scanner-write-tags")
+                            .primary()
+                            .label("Write FLAC tags")
+                            .disabled(self.status.busy || !preview.has_writable())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.send(Command::WriteTags(preview_for_write.clone()), cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("scanner-cancel-tag-write")
+                            .ghost()
+                            .label("Cancel")
+                            .disabled(self.status.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(service) = &this.service {
+                                    service.clear_tag_write();
+                                    this.status = service.status();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_tag_write_report(
+        &self,
+        report: Arc<TagWriteReport>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let retry_scan = report.scan;
+        let retry_targets = report.retry_targets.clone();
+        let retry_jobs = report.previous_jobs.clone();
+        v_flex()
+            .id("scanner-tag-write-report")
+            .gap_2()
+            .p_3()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(cx.theme().border)
+            .child(
+                label(
+                    "tag-write-report-heading",
+                    format!(
+                        "FLAC tag write result · {} written · {} deferred · {} failed",
+                        report.written_count(),
+                        report.deferred_count(),
+                        report.failed_count(),
+                    ),
+                )
+                .font_semibold(),
+            )
+            .children(report.outcomes.iter().map(|outcome| {
+                let status = match &outcome.kind {
+                    TagWriteOutcomeKind::Written => match &outcome.backup {
+                        Some(_) => "Written (backup saved)".into(),
+                        None => "Written".into(),
+                    },
+                    TagWriteOutcomeKind::Unchanged => "Unchanged".into(),
+                    TagWriteOutcomeKind::Deferred(reason) => format!("Deferred: {reason}"),
+                    TagWriteOutcomeKind::ChangedSinceReview => {
+                        "Refused: file changed since review".into()
+                    }
+                    TagWriteOutcomeKind::Skipped(reason) => format!("Skipped: {reason}"),
+                    TagWriteOutcomeKind::Failed(reason) => format!("Failed: {reason}"),
+                };
+                label(
+                    SharedString::from(format!("tag-write-outcome-{}", outcome.file)),
+                    format!("{} · {status}", outcome.title),
+                )
+                .text_xs()
+                .into_any_element()
+            }))
+            .when(report.has_unfinished(), |panel| {
+                panel.child(
+                    Button::new("scanner-retry-tags")
+                        .label("Retry unfinished")
+                        .disabled(self.status.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.send(
+                                Command::RetryTagWrite(
+                                    retry_scan,
+                                    retry_targets.clone(),
+                                    retry_jobs.clone(),
+                                ),
+                                cx,
+                            );
+                        })),
+                )
+            })
             .into_any_element()
     }
 }
@@ -741,6 +944,26 @@ fn peak(value: Option<f64>) -> String {
     value
         .map(|v| format!("{v:.6}"))
         .unwrap_or_else(|| "Unavailable".into())
+}
+
+fn format_rg_tags(tags: &ReplayGainTags) -> String {
+    if tags.is_empty() {
+        return "None".into();
+    }
+    let mut parts = Vec::new();
+    if let Some(gain) = tags.track_gain {
+        parts.push(format!("Track {:+.2} dB", gain.get()));
+    }
+    if let Some(peak) = tags.track_peak {
+        parts.push(format!("Track peak {:.6}", peak.get()));
+    }
+    if let Some(gain) = tags.album_gain {
+        parts.push(format!("Album {:+.2} dB", gain.get()));
+    }
+    if let Some(peak) = tags.album_peak {
+        parts.push(format!("Album peak {:.6}", peak.get()));
+    }
+    parts.join(" · ")
 }
 
 fn scan_time(timestamp_ms: i64) -> String {

@@ -1,8 +1,11 @@
 //! Nonblocking queue commands. The worker owns storage, source resolution and engine events.
 
+mod replaygain;
 #[cfg(test)]
 pub(crate) mod tests;
 mod worker;
+
+pub use replaygain::{AppSourceSummary, FileTagSummary, SourceComparison};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +15,7 @@ use std::time::Duration;
 
 use parabolica_audio::engine::{EngineEvent, Output, PlaybackEngine};
 use parabolica_domain::control::Generation;
-use parabolica_domain::gain::Volume;
+use parabolica_domain::gain::{PlaybackContext, ReplayGainSettings, Volume};
 use parabolica_domain::ids::{MediaFileId, PlaylistEntryId, PlaylistId, QueueEntryId};
 use parabolica_domain::output::{AudioEndpoint, OutputSelection};
 use parabolica_domain::playback::TransportState;
@@ -91,6 +94,10 @@ pub struct QueueSnapshot {
     pub ready: bool,
     pub last_created_playlist: Option<PlaylistId>,
     pub last_export: Option<M3u8Export>,
+    pub replaygain_settings: ReplayGainSettings,
+    pub replaygain_context: PlaybackContext,
+    pub replaygain_comparison: Option<SourceComparison>,
+    pub replaygain_settings_error: Option<String>,
 }
 
 impl Default for QueueSnapshot {
@@ -120,6 +127,10 @@ impl Default for QueueSnapshot {
             ready: false,
             last_created_playlist: None,
             last_export: None,
+            replaygain_settings: ReplayGainSettings::default(),
+            replaygain_context: PlaybackContext::Mixed,
+            replaygain_comparison: None,
+            replaygain_settings_error: None,
         }
     }
 }
@@ -136,6 +147,16 @@ struct Handle {
     thread: Mutex<Option<JoinHandle<()>>>,
     shutdown: Arc<AtomicBool>,
     command_error: Mutex<Option<String>>,
+}
+
+/// A settings change applied by the worker to its current settings, so successive UI changes
+/// compose instead of overwriting each other from a not-yet-updated snapshot.
+struct ReplayGainUpdate(Box<dyn FnOnce(&mut ReplayGainSettings) + Send>);
+
+impl std::fmt::Debug for ReplayGainUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReplayGainUpdate")
+    }
 }
 
 #[derive(Debug)]
@@ -157,6 +178,7 @@ enum Command {
         position: Duration,
     },
     Volume(Volume),
+    UpdateReplayGain(ReplayGainUpdate),
     SelectOutput(OutputSelection),
     RefreshOutputs,
     DriverPanel,
@@ -337,6 +359,18 @@ impl QueueService {
     }
     pub fn set_volume(&self, volume: Volume) -> bool {
         self.send(Command::Volume(volume))
+    }
+    #[cfg(test)]
+    pub fn set_replaygain(&self, settings: ReplayGainSettings) -> bool {
+        self.update_replaygain(move |current| *current = settings)
+    }
+    pub fn update_replaygain(
+        &self,
+        update: impl FnOnce(&mut ReplayGainSettings) + Send + 'static,
+    ) -> bool {
+        self.send(Command::UpdateReplayGain(ReplayGainUpdate(Box::new(
+            update,
+        ))))
     }
     pub fn create_playlist(&self, name: String) -> bool {
         self.send(Command::CreatePlaylist(name))

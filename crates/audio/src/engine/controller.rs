@@ -1,6 +1,6 @@
 //! The playback controller thread: owns transport state, the output stream and the worker.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::transitions::{PlaybackSequence, SequenceError};
 use parabolica_domain::control::{Generation, GenerationCounter, SnapshotSequencer, Tagged};
 use parabolica_domain::format::{OutputFormat, PcmFormat, PcmSample, SampleRate};
-use parabolica_domain::gain::{GainSelection, Volume};
+use parabolica_domain::gain::{AppliedGain, GainSelection, ResolvedReplayGain, Volume};
 use parabolica_domain::ids::QueueEntryId;
 use parabolica_domain::output::{NegotiatedOutput, OutputSelection, PlaybackRoute};
 use parabolica_domain::playback::{PlaybackSnapshot, PositionStamp, TransportState};
@@ -59,6 +59,8 @@ pub(crate) enum Command {
         position: Duration,
     },
     SetVolume(Volume),
+    UpdateReplayGain(HashMap<QueueEntryId, ResolvedReplayGain>),
+    UpdatePendingReplayGain(HashMap<QueueEntryId, ResolvedReplayGain>),
     SelectOutput(OutputSelection),
     InspectOutput,
     DriverPanel,
@@ -193,6 +195,17 @@ impl PlaybackEngine {
     pub fn set_volume(&self, volume: Volume) {
         self.send(Command::SetVolume(volume));
     }
+
+    /// Apply an explicit live ReplayGain setting change to the active sequence.
+    pub fn update_replaygain(&self, gains: HashMap<QueueEntryId, ResolvedReplayGain>) {
+        self.send(Command::UpdateReplayGain(gains));
+    }
+
+    /// Update pending sequence gains for upcoming track transitions without modifying the
+    /// currently playing track.
+    pub fn update_pending_replaygain(&self, gains: HashMap<QueueEntryId, ResolvedReplayGain>) {
+        self.send(Command::UpdatePendingReplayGain(gains));
+    }
 }
 
 impl Drop for PlaybackEngine {
@@ -217,6 +230,7 @@ struct Current {
     source: ResolvedSource,
     path: PathBuf,
     info: Option<SourceInfo>,
+    replaygain: Option<ResolvedReplayGain>,
     /// Source frame at which the current epoch started.
     base_frame: u64,
     primed: bool,
@@ -400,6 +414,80 @@ impl Controller {
                 }
                 self.publish();
             }
+            Command::UpdateReplayGain(gains) => {
+                let require = gains
+                    .values()
+                    .any(|g| g.effective_mode != parabolica_domain::gain::EffectiveGainMode::Off);
+                if let Some(sequence) = &mut self.sequence {
+                    sequence.set_require_resolved_gains(require);
+                    sequence.set_gains(gains.clone());
+                }
+                if let Some(current) = &mut self.current {
+                    current.replaygain = gains.get(&current.entry).cloned();
+                }
+                if let Some(stream) = &self.stream {
+                    if self.want_playing {
+                        stream.worker.send(WorkerCommand::UpdateGains {
+                            generation: self.generations.current(),
+                            gains,
+                            apply_to_current: true,
+                        });
+                        self.publish();
+                    } else if let Some(sequence) = self.sequence.clone()
+                        && let Some(current) = &self.current
+                        && (!require || current.replaygain.is_some())
+                        && let Ok(index) = sequence.index(current.entry)
+                    {
+                        let position =
+                            self.position().map_or(current.requested_position, |stamp| {
+                                frames_to_duration(stamp.frame, stamp.rate)
+                            });
+                        self.load_sequence(sequence, index, position, true, false);
+                    } else {
+                        self.publish();
+                    }
+                } else {
+                    self.publish();
+                }
+            }
+            Command::UpdatePendingReplayGain(gains) => {
+                if let Some(sequence) = &mut self.sequence {
+                    sequence.merge_gains(gains.clone());
+                }
+                let mut current_resolved = false;
+                if let Some(current) = &mut self.current
+                    && current.replaygain.is_none()
+                    && let Some(resolved) = gains.get(&current.entry)
+                {
+                    current.replaygain = Some(resolved.clone());
+                    current_resolved = true;
+                }
+                if let Some(stream) = &self.stream {
+                    if current_resolved
+                        && !self.want_playing
+                        && let Some(sequence) = self.sequence.clone()
+                        && let Some(current) = &self.current
+                        && let Ok(index) = sequence.index(current.entry)
+                    {
+                        let position =
+                            self.position().map_or(current.requested_position, |stamp| {
+                                frames_to_duration(stamp.frame, stamp.rate)
+                            });
+                        self.load_sequence(sequence, index, position, true, false);
+                    } else {
+                        stream.worker.send(WorkerCommand::UpdateGains {
+                            generation: self.generations.current(),
+                            gains,
+                            apply_to_current: false,
+                        });
+                        if current_resolved {
+                            self.publish();
+                        }
+                    }
+                } else if current_resolved {
+                    self.publish();
+                }
+            }
         }
     }
 
@@ -485,12 +573,14 @@ impl Controller {
         self.reconfigure_drained_at = None;
         self.announce_start = announce_start;
         self.initial_boundary = true;
+        let replaygain = sequence.gain_for(entry).cloned();
         self.sequence = Some(sequence.clone());
         self.current = Some(Current {
             entry,
             source,
             path,
             info: Some(info.clone()),
+            replaygain,
             base_frame: crate::decode::duration_to_frames(position, info.format.rate),
             primed: false,
             ended: false,
@@ -528,6 +618,12 @@ impl Controller {
         };
         if sequence.index(current.entry).is_err() {
             sequence.prepend_detached(current.entry, current.source.clone());
+        }
+        if let Some(rg) = &current.replaygain {
+            sequence
+                .gains
+                .entry(current.entry)
+                .or_insert_with(|| rg.clone());
         }
         let index = sequence
             .index(current.entry)
@@ -733,12 +829,14 @@ impl Controller {
                 });
             }
             let primed = self.current.as_ref().is_some_and(|current| current.primed);
+            let replaygain = sequence.gain_for(entry).cloned();
             let info_rate = info.format.rate;
             self.current = Some(Current {
                 entry,
                 source,
                 path,
                 info: Some(info),
+                replaygain,
                 base_frame: boundary.start,
                 primed,
                 ended: false,
@@ -1002,13 +1100,22 @@ impl Controller {
             .as_ref()
             .and_then(|current| current.info.as_ref())
             .map(|info| &info.format);
+        let replaygain = self
+            .current
+            .as_ref()
+            .and_then(|current| current.replaygain.clone());
         let processing = ProcessingState {
+            gain: replaygain.as_ref().map_or(AppliedGain::UNITY, |rg| rg.gain),
             volume: self.volume,
-            ..ProcessingState::TRANSPARENT
+            optional_dsp: replaygain.as_ref().is_some_and(|rg| rg.true_peak_limiter),
         };
         let signal_path = route
             .as_ref()
             .map(|route| SignalPath::describe(route, source_format, &processing));
+        let gain_selection = replaygain
+            .as_ref()
+            .map(ResolvedReplayGain::to_gain_selection)
+            .or_else(|| self.current.as_ref().map(|_| GainSelection::Bypassed));
         let playback = PlaybackSnapshot {
             generation: self.generations.current(),
             transport: self.transport,
@@ -1021,7 +1128,7 @@ impl Controller {
                 .and_then(SourceInfo::duration),
             route,
             signal_path,
-            gain: self.current.as_ref().map(|_| GainSelection::Bypassed),
+            gain: gain_selection,
             volume: self.volume,
         };
         EngineSnapshot {
@@ -1032,6 +1139,7 @@ impl Controller {
                 .as_ref()
                 .and_then(|current| current.info.clone()),
             output: self.stream.as_ref().map(|stream| stream.negotiated.clone()),
+            replaygain,
             underruns: self.last_underruns,
             failure: self.failure.clone(),
         }
