@@ -112,9 +112,8 @@ pub(crate) fn reserve_path(path: &Path) -> PathReservation {
     PathReservation { key }
 }
 
-/// A verified temporary file and backup, waiting for [`Prepared::commit`].
 #[derive(Debug)]
-pub struct Prepared {
+struct PreparedInner {
     target: PathBuf,
     temp: PathBuf,
     backup: PathBuf,
@@ -123,36 +122,42 @@ pub struct Prepared {
     _reservation: PathReservation,
 }
 
+/// A verified temporary file and backup, waiting for [`Prepared::commit`].
+#[derive(Debug)]
+pub struct Prepared(Box<PreparedInner>);
+
 impl Prepared {
     pub fn backup(&self) -> &Path {
-        &self.backup
+        &self.0.backup
     }
 
     /// The content the target will have after the rename. Size and digest are final; the
     /// modification time is that of the temporary file.
     pub fn expected(&self) -> io::Result<FileSignature> {
-        let metadata = fs::metadata(&self.temp)?;
+        let metadata = fs::metadata(&self.0.temp)?;
         Ok(FileSignature {
             size_bytes: metadata.len(),
             modified_unix_nanos: modified_nanos(&metadata),
-            content_digest: Some(self.digest),
+            content_digest: Some(self.0.digest),
         })
     }
 
     /// Replace the target. Fails with [`WriteError::Changed`] if its size or modification time
     /// moved after preparation. On failure the backup is removed, since nothing was written.
     pub fn commit(self, hooks: &dyn Hooks) -> Result<FileSignature, WriteError> {
+        let inner = &self.0;
         let result = (|| {
             hooks
-                .at(Step::BeforeReplace, &self.target)
+                .at(Step::BeforeReplace, &inner.target)
                 .map_err(|error| failure(error, "Write failed"))?;
-            let current = fs::metadata(&self.target).map_err(|e| failure(e, "File unavailable"))?;
-            if current.len() != self.reviewed.size_bytes
-                || modified_nanos(&current) != self.reviewed.modified_unix_nanos
+            let current =
+                fs::metadata(&inner.target).map_err(|e| failure(e, "File unavailable"))?;
+            if current.len() != inner.reviewed.size_bytes
+                || modified_nanos(&current) != inner.reviewed.modified_unix_nanos
             {
                 return Err(WriteError::Changed);
             }
-            fs::rename(&self.temp, &self.target).map_err(|error| {
+            fs::rename(&inner.temp, &inner.target).map_err(|error| {
                 // Windows refuses to replace a file another process has open without
                 // delete sharing. The temporary file in the same folder was writable, so this
                 // is not a permissions problem.
@@ -162,25 +167,26 @@ impl Prepared {
                     failure(error, "Replace failed")
                 }
             })?;
-            sync_parent(&self.target);
-            let written = fs::metadata(&self.target).map_err(|e| failure(e, "File unavailable"))?;
+            sync_parent(&inner.target);
+            let written =
+                fs::metadata(&inner.target).map_err(|e| failure(e, "File unavailable"))?;
             Ok(FileSignature {
                 size_bytes: written.len(),
                 modified_unix_nanos: modified_nanos(&written),
-                content_digest: Some(self.digest),
+                content_digest: Some(inner.digest),
             })
         })();
         if result.is_err() {
-            let _ = fs::remove_file(&self.temp);
-            let _ = fs::remove_file(&self.backup);
+            let _ = fs::remove_file(&inner.temp);
+            let _ = fs::remove_file(&inner.backup);
         }
         result
     }
 
     /// Remove the temporary file and backup without touching the target.
     pub fn abandon(self) {
-        let _ = fs::remove_file(&self.temp);
-        let _ = fs::remove_file(&self.backup);
+        let _ = fs::remove_file(&self.0.temp);
+        let _ = fs::remove_file(&self.0.backup);
     }
 }
 
@@ -233,14 +239,14 @@ pub fn prepare(
         {
             return Err(WriteError::Failed("Backup is incomplete".into()));
         }
-        Ok(Preparation::Ready(Prepared {
+        Ok(Preparation::Ready(Prepared(Box::new(PreparedInner {
             target: target.to_owned(),
             temp: temp.to_owned(),
             backup: backup.to_owned(),
             reviewed: reviewed.clone(),
             digest,
             _reservation: reservation.take().expect("path reservation held"),
-        }))
+        }))))
     });
     if !matches!(result, Ok(Preparation::Ready(_))) {
         let _ = fs::remove_file(temp);
