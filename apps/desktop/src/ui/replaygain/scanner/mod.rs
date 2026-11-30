@@ -755,6 +755,7 @@ impl Scanner {
     ) -> AnyElement {
         let retry_scan = report.scan;
         let retry_targets = report.retry_targets.clone();
+        let retry_jobs = report.previous_jobs.clone();
         v_flex()
             .id("scanner-tag-write-report")
             .gap_2()
@@ -802,7 +803,11 @@ impl Scanner {
                         .disabled(self.status.busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.send(
-                                Command::RetryTagWrite(retry_scan, retry_targets.clone()),
+                                Command::RetryTagWrite(
+                                    retry_scan,
+                                    retry_targets.clone(),
+                                    retry_jobs.clone(),
+                                ),
                                 cx,
                             );
                         })),

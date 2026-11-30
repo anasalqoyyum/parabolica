@@ -182,6 +182,7 @@ struct Track {
     entry_frames: u64,
     primed: bool,
     decoder_done: bool,
+    waiting_for_gain: Option<usize>,
     finished: bool,
 }
 
@@ -202,7 +203,17 @@ struct Worker {
 impl Worker {
     fn run(mut self) {
         loop {
-            let busy = self.track.as_ref().is_some_and(|track| !track.finished);
+            let busy =
+                self.track.as_ref().is_some_and(|track| {
+                    !track.finished
+                        && (track.pending_at < track.pending.len()
+                            || track.waiting_for_gain.is_none_or(|index| {
+                                !track.sequence.require_resolved_gains
+                                    || track.sequence.entries.get(index).is_some_and(|(id, _)| {
+                                        track.sequence.gain_for(*id).is_some()
+                                    })
+                            }))
+                });
             let command = if busy {
                 match self.commands.try_recv() {
                     Ok(command) => Some(command),
@@ -259,6 +270,10 @@ impl Worker {
                     && track.generation == generation
                 {
                     if apply_to_current {
+                        let require = gains.values().any(|g| {
+                            g.effective_mode != parabolica_domain::gain::EffectiveGainMode::Off
+                        });
+                        track.sequence.set_require_resolved_gains(require);
                         track.sequence.set_gains(gains);
                         let entry = track.sequence.entries[track.index].0;
                         let resolved = track.sequence.gain_for(entry).cloned();
@@ -398,6 +413,7 @@ impl Worker {
             entry_frames: start,
             primed: false,
             decoder_done: false,
+            waiting_for_gain: None,
             finished: false,
         });
         Ok(())
@@ -485,6 +501,15 @@ impl Worker {
             track.decoder_done = true;
             return;
         };
+        let next_entry = track.sequence.entries[index].0;
+        if track.sequence.require_resolved_gains && track.sequence.gain_for(next_entry).is_none() {
+            track.waiting_for_gain = Some(index);
+            if !track.primed {
+                track.primed = true;
+                self.report(track.generation, WorkerReport::Primed);
+            }
+            return;
+        }
         let opened = if let Some(source) = track.cache.get(&index) {
             Ok(Input::Cached {
                 source: source.clone(),
@@ -603,6 +628,20 @@ impl Worker {
                 if !track.primed {
                     track.primed = true;
                     self.report(track.generation, WorkerReport::Primed);
+                }
+            } else if let Some(waiting_index) = track.waiting_for_gain {
+                let ready = !track.sequence.require_resolved_gains
+                    || track
+                        .sequence
+                        .entries
+                        .get(waiting_index)
+                        .is_some_and(|(id, _)| track.sequence.gain_for(*id).is_some());
+                if ready {
+                    track.waiting_for_gain = None;
+                    self.advance(&mut track);
+                } else {
+                    self.track = Some(track);
+                    return false;
                 }
             } else {
                 track.decoded.clear();

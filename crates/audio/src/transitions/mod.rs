@@ -11,6 +11,7 @@ use parabolica_domain::source::ResolvedSource;
 pub struct PlaybackSequence {
     pub(crate) entries: Vec<(QueueEntryId, ResolvedSource)>,
     pub(crate) gains: HashMap<QueueEntryId, ResolvedReplayGain>,
+    pub(crate) require_resolved_gains: bool,
     pub(crate) repeat: RepeatMode,
     detached: bool,
 }
@@ -42,6 +43,7 @@ impl PlaybackSequence {
         Ok(Self {
             entries,
             gains: HashMap::new(),
+            require_resolved_gains: false,
             repeat,
             detached: false,
         })
@@ -50,6 +52,17 @@ impl PlaybackSequence {
     pub fn with_gains(mut self, gains: HashMap<QueueEntryId, ResolvedReplayGain>) -> Self {
         self.gains = gains;
         self
+    }
+
+    /// Require every transitioned entry to have a resolved ReplayGain entry before the decoder
+    /// advances into it, preventing unresolved entries from silently playing bypassed.
+    pub fn with_require_resolved_gains(mut self, require: bool) -> Self {
+        self.require_resolved_gains = require;
+        self
+    }
+
+    pub(crate) fn set_require_resolved_gains(&mut self, require: bool) {
+        self.require_resolved_gains = require;
     }
 
     pub fn gain_for(&self, entry: QueueEntryId) -> Option<&ResolvedReplayGain> {

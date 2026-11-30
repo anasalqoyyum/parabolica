@@ -35,7 +35,9 @@ pub enum GainSourceInput {
     },
     Unavailable {
         reason: String,
-        peak: Option<(LinearPeak, PeakProvenance)>,
+        track_peak: Option<LinearPeak>,
+        album_peak: Option<LinearPeak>,
+        peak_provenance: Option<PeakProvenance>,
     },
 }
 
@@ -75,13 +77,25 @@ pub fn resolve(
             None,
             None,
         ),
-        GainSourceInput::Unavailable { reason, peak } => (
-            GainSourceStatus::Unavailable { reason },
-            0.0_f64,
-            settings.preamp_without_rg,
-            peak.map(|(p, _)| p),
-            peak.map(|(_, prov)| prov),
-        ),
+        GainSourceInput::Unavailable {
+            reason,
+            track_peak,
+            album_peak,
+            peak_provenance,
+        } => {
+            let peak = match effective_mode {
+                EffectiveGainMode::Track => track_peak,
+                EffectiveGainMode::Album => album_peak,
+                EffectiveGainMode::Off => None,
+            };
+            (
+                GainSourceStatus::Unavailable { reason },
+                0.0_f64,
+                settings.preamp_without_rg,
+                peak,
+                peak.and(peak_provenance),
+            )
+        }
         GainSourceInput::Available {
             track,
             album,
@@ -644,5 +658,44 @@ mod tests {
         // Right after frame 200, the live gain ramp smoothly rises toward unity (0.4 * 1.0 = 0.4).
         assert!(out[200] < out[250] && out[250] < out[600]);
         assert!((out[799] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unavailable_gain_uses_mode_specific_peak_for_album_and_track() {
+        let settings = ReplayGainSettings {
+            mode: ReplayGainMode::Album,
+            preamp_without_rg: Decibels::new(6.0).unwrap(),
+            peak_protection: PeakProtection::PreventClipping,
+            ceiling_dbfs: Decibels::ZERO,
+            ..ReplayGainSettings::default()
+        };
+        let quiet_track = GainSourceInput::Unavailable {
+            reason: "Malformed gain tag".into(),
+            track_peak: LinearPeak::new(0.25),
+            album_peak: LinearPeak::new(1.0),
+            peak_provenance: Some(PeakProvenance::FileTag),
+        };
+        let loud_track = GainSourceInput::Unavailable {
+            reason: "Malformed gain tag".into(),
+            track_peak: LinearPeak::new(1.0),
+            album_peak: LinearPeak::new(1.0),
+            peak_provenance: Some(PeakProvenance::FileTag),
+        };
+
+        // Album mode uses the shared album peak (1.0), capping both tracks identically at 0 dB.
+        let q_album = resolve(settings, PlaybackContext::OrderedAlbum, quiet_track.clone());
+        let l_album = resolve(settings, PlaybackContext::OrderedAlbum, loud_track);
+        assert_eq!(q_album.gain.applied, Decibels::ZERO);
+        assert_eq!(q_album.gain, l_album.gain);
+        assert_eq!(q_album.peak, LinearPeak::new(1.0));
+
+        // Track mode uses the track's own peak (0.25), allowing the full +6 dB without-RG preamp.
+        let track_settings = ReplayGainSettings {
+            mode: ReplayGainMode::Track,
+            ..settings
+        };
+        let q_track = resolve(track_settings, PlaybackContext::Mixed, quiet_track);
+        assert!((q_track.gain.applied.get() - 6.0).abs() < 1e-4);
+        assert_eq!(q_track.peak, LinearPeak::new(0.25));
     }
 }

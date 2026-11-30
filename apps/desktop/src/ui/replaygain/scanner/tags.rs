@@ -1,5 +1,7 @@
-//! Explicit reviewed FLAC ReplayGain tag writes using the safe backup-and-replace pipeline.
+//! Explicit reviewed FLAC ReplayGain tag writes using the shared restart-safe tag-write job
+//! ledger (`Storage::create_tag_write` + `parabolica_tags::job::run`).
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -7,15 +9,17 @@ use std::sync::Mutex;
 use parabolica_domain::control::CancelToken;
 use parabolica_domain::files::{ContentDigest, FileSignature};
 use parabolica_domain::gain::{Decibels, LinearPeak, PeakMethod};
-use parabolica_domain::ids::{JobId, MediaFileId};
-use parabolica_domain::tags::{FieldChange, FieldEdit};
+use parabolica_domain::ids::{JobId, MediaFileId, ReleaseId};
+use parabolica_domain::tags::{FieldChange, FieldEdit, TagPatch};
 use parabolica_replaygain::tag_mapping::{
     ReplayGainTags, album_field_changes, parse_vorbis_comments, track_field_changes,
 };
 use parabolica_storage::Storage;
 use parabolica_storage::replaygain::{ScanMode, ScanState};
+use parabolica_storage::tag_writes::{NewTagWrite, TagTargetState, TagWriteTarget as StoredTarget};
 use parabolica_tags::FileTags;
-use parabolica_tags::write::{self, FileEdit, NoHooks, Preparation, WriteError};
+use parabolica_tags::job::{self, Ledger, SidecarState, TargetPlan, TargetState};
+use parabolica_tags::write::{self, NoHooks};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagWriteTargetStatus {
@@ -27,6 +31,7 @@ pub enum TagWriteTargetStatus {
 #[derive(Debug, Clone)]
 pub struct TagWriteTarget {
     pub file: MediaFileId,
+    pub album: Option<ReleaseId>,
     pub title: String,
     pub path: Option<PathBuf>,
     pub current: Option<ReplayGainTags>,
@@ -95,6 +100,7 @@ pub struct TagWriteReport {
     pub scan: JobId,
     pub outcomes: Vec<TagWriteFileOutcome>,
     pub retry_targets: Vec<TagWriteTarget>,
+    pub previous_jobs: HashMap<ReleaseId, JobId>,
 }
 
 impl TagWriteReport {
@@ -145,9 +151,20 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
 
     for group in &record.groups {
         for member in &group.members {
+            let album =
+                storage
+                    .album_of_file(member.file)
+                    .ok()
+                    .flatten()
+                    .or_else(|| {
+                        group.reviewed.albums.iter().find_map(|(album, files)| {
+                            files.contains(&member.file).then_some(*album)
+                        })
+                    });
             let Some(measurement) = &member.measurement else {
                 targets.push(skipped(
                     member.file,
+                    album,
                     member.title.clone(),
                     None,
                     "Track has no completed measurement".into(),
@@ -157,6 +174,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
             if group.stale {
                 targets.push(skipped(
                     member.file,
+                    album,
                     member.title.clone(),
                     None,
                     "Scan result is stale; rescan before writing tags".into(),
@@ -168,6 +186,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                 Err(_) => {
                     targets.push(skipped(
                         member.file,
+                        album,
                         member.title.clone(),
                         None,
                         "File is missing or its folder is offline".into(),
@@ -182,6 +201,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                     .unwrap_or_else(|| "Non-FLAC".to_owned());
                 targets.push(skipped(
                     member.file,
+                    album,
                     member.title.clone(),
                     Some(path),
                     format!("{ext} tag writes are not supported in this build"),
@@ -194,6 +214,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                 Err(error) => {
                     targets.push(skipped(
                         member.file,
+                        album,
                         member.title.clone(),
                         Some(path),
                         format!("Can't read file: {error}"),
@@ -204,6 +225,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
             if reviewed.content_digest != measurement.signature.content_digest {
                 targets.push(skipped(
                     member.file,
+                    album,
                     member.title.clone(),
                     Some(path),
                     "File changed since scan; rescan before writing tags".into(),
@@ -216,6 +238,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                 Err(error) => {
                     targets.push(skipped(
                         member.file,
+                        album,
                         member.title.clone(),
                         Some(path),
                         format!("Can't read FLAC metadata: {error}"),
@@ -252,6 +275,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
                 } else {
                     targets.push(skipped(
                         member.file,
+                        album,
                         member.title.clone(),
                         Some(path),
                         "Album analysis is incomplete".into(),
@@ -270,6 +294,7 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
 
             targets.push(TagWriteTarget {
                 file: member.file,
+                album,
                 title: member.title.clone(),
                 path: Some(path),
                 current: Some(current),
@@ -290,231 +315,326 @@ pub(super) fn review(storage: &Storage, scan: JobId) -> Result<TagWritePreview, 
     })
 }
 
-/// Write reviewed FLAC ReplayGain tags safely with per-file verification, backups, in-use deferral
-/// and App Library signature retargeting.
+/// Write reviewed FLAC ReplayGain tags safely through the persisted tag-write job ledger so
+/// crash recovery, backups, restore and history match `Files & tags`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute(
     storage: &Storage,
     targets: &[TagWriteTarget],
     scan: JobId,
+    previous_jobs: &HashMap<ReleaseId, JobId>,
     backups_root: &Path,
     in_use: &Mutex<Option<PathBuf>>,
     cancel: &CancelToken,
     mut on_progress: impl FnMut(&str, usize, usize),
 ) -> TagWriteReport {
-    let run_backups = backups_root.join(format!("{scan}-{}", JobId::generate()));
-    let mut backups_created = false;
     let total = targets.len();
-    let mut outcomes = Vec::with_capacity(total);
+    let mut outcomes_by_file: HashMap<MediaFileId, TagWriteFileOutcome> =
+        HashMap::with_capacity(total);
     let mut retry_targets = Vec::new();
+    let mut new_jobs = previous_jobs.clone();
+    let mut grouped_albums: Vec<(ReleaseId, Vec<&TagWriteTarget>)> = Vec::new();
 
-    for (index, target) in targets.iter().enumerate() {
-        on_progress(&target.title, index, total);
-
+    for target in targets {
         match &target.status {
             TagWriteTargetStatus::Skipped(reason) => {
-                outcomes.push(TagWriteFileOutcome {
-                    file: target.file,
-                    title: target.title.clone(),
-                    kind: TagWriteOutcomeKind::Skipped(reason.clone()),
-                    backup: None,
-                });
-                continue;
-            }
-            TagWriteTargetStatus::Unchanged => {
-                outcomes.push(TagWriteFileOutcome {
-                    file: target.file,
-                    title: target.title.clone(),
-                    kind: TagWriteOutcomeKind::Unchanged,
-                    backup: None,
-                });
-                continue;
-            }
-            TagWriteTargetStatus::Ready => {}
-        }
-
-        if cancel.is_cancelled() {
-            outcomes.push(TagWriteFileOutcome {
-                file: target.file,
-                title: target.title.clone(),
-                kind: TagWriteOutcomeKind::Deferred("Cancelled before write".into()),
-                backup: None,
-            });
-            retry_targets.push(target.clone());
-            continue;
-        }
-
-        let (Some(path), Some(reviewed)) = (&target.path, &target.reviewed) else {
-            outcomes.push(TagWriteFileOutcome {
-                file: target.file,
-                title: target.title.clone(),
-                kind: TagWriteOutcomeKind::Failed("Missing reviewed file metadata".into()),
-                backup: None,
-            });
-            continue;
-        };
-
-        if is_open(in_use, path) {
-            outcomes.push(TagWriteFileOutcome {
-                file: target.file,
-                title: target.title.clone(),
-                kind: TagWriteOutcomeKind::Deferred(
-                    "File is open in the player; stop playback and retry".into(),
-                ),
-                backup: None,
-            });
-            retry_targets.push(target.clone());
-            continue;
-        }
-
-        if !backups_created {
-            if let Err(error) = fs::create_dir_all(&run_backups) {
-                outcomes.push(TagWriteFileOutcome {
-                    file: target.file,
-                    title: target.title.clone(),
-                    kind: TagWriteOutcomeKind::Failed(format!(
-                        "Can't create backup folder: {error}"
-                    )),
-                    backup: None,
-                });
-                retry_targets.push(target.clone());
-                continue;
-            }
-            backups_created = true;
-        }
-
-        let Some(parent) = path.parent() else {
-            outcomes.push(TagWriteFileOutcome {
-                file: target.file,
-                title: target.title.clone(),
-                kind: TagWriteOutcomeKind::Failed("File has no parent folder".into()),
-                backup: None,
-            });
-            continue;
-        };
-        let temp = parent.join(format!(".parabolica-rg-{}.tmp", JobId::generate()));
-        let backup = run_backups.join(format!("{}.flac", target.file));
-        let edit = FileEdit {
-            fields: &target.changes,
-            pictures: &[],
-        };
-
-        match write::prepare(path, reviewed, edit, &temp, &backup, &NoHooks) {
-            Ok(Preparation::Unchanged) => {
-                outcomes.push(TagWriteFileOutcome {
-                    file: target.file,
-                    title: target.title.clone(),
-                    kind: TagWriteOutcomeKind::Unchanged,
-                    backup: None,
-                });
-            }
-            Ok(Preparation::Ready(prepared)) => {
-                if is_open(in_use, path) {
-                    prepared.abandon();
-                    outcomes.push(TagWriteFileOutcome {
+                outcomes_by_file.insert(
+                    target.file,
+                    TagWriteFileOutcome {
                         file: target.file,
                         title: target.title.clone(),
-                        kind: TagWriteOutcomeKind::Deferred(
-                            "File is open in the player; stop playback and retry".into(),
-                        ),
+                        kind: TagWriteOutcomeKind::Skipped(reason.clone()),
                         backup: None,
-                    });
-                    retry_targets.push(target.clone());
-                    continue;
-                }
-                let backup_path = prepared.backup().to_owned();
-                match prepared.commit(&NoHooks) {
-                    Ok(new_signature) => {
-                        if let Some(old_digest) = target.old_full_digest {
-                            let sampled =
-                                parabolica_library::index::sampled_digest(path, &new_signature)
-                                    .ok();
-                            let _ = storage.retarget_verified_tag_write(
-                                target.file,
-                                old_digest,
-                                new_signature,
-                                sampled,
-                            );
+                    },
+                );
+            }
+            TagWriteTargetStatus::Unchanged => {
+                outcomes_by_file.insert(
+                    target.file,
+                    TagWriteFileOutcome {
+                        file: target.file,
+                        title: target.title.clone(),
+                        kind: TagWriteOutcomeKind::Unchanged,
+                        backup: None,
+                    },
+                );
+            }
+            TagWriteTargetStatus::Ready => {
+                let album = target
+                    .album
+                    .or_else(|| storage.album_of_file(target.file).ok().flatten());
+                match (album, &target.path, &target.reviewed) {
+                    (Some(album), Some(_), Some(_)) => {
+                        if let Some((_, list)) =
+                            grouped_albums.iter_mut().find(|(id, _)| *id == album)
+                        {
+                            list.push(target);
+                        } else {
+                            grouped_albums.push((album, vec![target]));
                         }
-                        outcomes.push(TagWriteFileOutcome {
-                            file: target.file,
-                            title: target.title.clone(),
-                            kind: TagWriteOutcomeKind::Written,
-                            backup: Some(backup_path),
-                        });
                     }
-                    Err(WriteError::Changed) => {
-                        outcomes.push(TagWriteFileOutcome {
-                            file: target.file,
-                            title: target.title.clone(),
-                            kind: TagWriteOutcomeKind::ChangedSinceReview,
-                            backup: None,
-                        });
-                    }
-                    Err(WriteError::InUse(msg)) => {
-                        outcomes.push(TagWriteFileOutcome {
-                            file: target.file,
-                            title: target.title.clone(),
-                            kind: TagWriteOutcomeKind::Deferred(msg),
-                            backup: None,
-                        });
-                        retry_targets.push(target.clone());
-                    }
-                    Err(WriteError::Failed(msg)) => {
-                        outcomes.push(TagWriteFileOutcome {
-                            file: target.file,
-                            title: target.title.clone(),
-                            kind: TagWriteOutcomeKind::Failed(msg),
-                            backup: None,
-                        });
-                        retry_targets.push(target.clone());
+                    _ => {
+                        outcomes_by_file.insert(
+                            target.file,
+                            TagWriteFileOutcome {
+                                file: target.file,
+                                title: target.title.clone(),
+                                kind: TagWriteOutcomeKind::Failed(
+                                    "Missing reviewed file or album metadata".into(),
+                                ),
+                                backup: None,
+                            },
+                        );
                     }
                 }
             }
-            Err(WriteError::Changed) => {
-                outcomes.push(TagWriteFileOutcome {
-                    file: target.file,
-                    title: target.title.clone(),
-                    kind: TagWriteOutcomeKind::ChangedSinceReview,
-                    backup: None,
-                });
+        }
+    }
+
+    let empty_images = HashMap::new();
+    let mut done_count = outcomes_by_file.len();
+
+    for (album, group_targets) in grouped_albums {
+        let plans: Vec<TargetPlan> = group_targets
+            .iter()
+            .map(|t| TargetPlan {
+                patch: TagPatch {
+                    target: t.file,
+                    reviewed: t.reviewed.clone().expect("checked reviewed"),
+                    fields: t.changes.clone(),
+                    artwork: Vec::new(),
+                },
+                path: t.path.clone().expect("checked path"),
+            })
+            .collect();
+
+        let stored_targets: Vec<StoredTarget> = plans
+            .iter()
+            .map(|p| StoredTarget {
+                patch: p.patch.clone(),
+                path: p.path.clone(),
+            })
+            .collect();
+
+        let job_id = match storage.create_tag_write(NewTagWrite {
+            album,
+            retry_of: previous_jobs.get(&album).copied(),
+            targets: stored_targets,
+            images: Vec::new(),
+            sidecars: Vec::new(),
+        }) {
+            Ok(id) => id,
+            Err(error) => {
+                for target in group_targets {
+                    outcomes_by_file.insert(
+                        target.file,
+                        TagWriteFileOutcome {
+                            file: target.file,
+                            title: target.title.clone(),
+                            kind: TagWriteOutcomeKind::Failed(format!(
+                                "Can't create tag-write job: {error}"
+                            )),
+                            backup: None,
+                        },
+                    );
+                    retry_targets.push((*target).clone());
+                }
+                continue;
             }
-            Err(WriteError::InUse(msg)) => {
-                outcomes.push(TagWriteFileOutcome {
-                    file: target.file,
-                    title: target.title.clone(),
-                    kind: TagWriteOutcomeKind::Deferred(msg),
-                    backup: None,
-                });
-                retry_targets.push(target.clone());
+        };
+
+        if let Err(error) = storage.start_tag_write(job_id) {
+            for target in group_targets {
+                outcomes_by_file.insert(
+                    target.file,
+                    TagWriteFileOutcome {
+                        file: target.file,
+                        title: target.title.clone(),
+                        kind: TagWriteOutcomeKind::Failed(format!(
+                            "Can't start tag-write job: {error}"
+                        )),
+                        backup: None,
+                    },
+                );
+                retry_targets.push((*target).clone());
             }
-            Err(WriteError::Failed(msg)) => {
-                outcomes.push(TagWriteFileOutcome {
+            continue;
+        }
+        new_jobs.insert(album, job_id);
+
+        let target_map: HashMap<MediaFileId, &TagWriteTarget> =
+            group_targets.iter().map(|t| (t.file, *t)).collect();
+        let mut ledger = ReplayGainLedger {
+            storage,
+            job: job_id,
+            targets: &target_map,
+            outcomes: &mut outcomes_by_file,
+            retry_targets: &mut retry_targets,
+            done: &mut done_count,
+            total,
+            on_progress: &mut on_progress,
+        };
+
+        let result = job::run(
+            job::Job {
+                id: job_id,
+                targets: &plans,
+                sidecars: &[],
+                images: &empty_images,
+                backup_dir: backups_root,
+            },
+            &mut ledger,
+            &|path| is_open(in_use, path),
+            cancel,
+            &NoHooks,
+        );
+        let cancelled = matches!(result, Ok(false)) || cancel.is_cancelled();
+        let _ = storage.finish_tag_write(job_id, cancelled);
+
+        // Any targets that remained Pending (for example due to cancellation or a ledger error)
+        // stay retryable and appear in the report.
+        for target in group_targets {
+            if let std::collections::hash_map::Entry::Vacant(slot) =
+                outcomes_by_file.entry(target.file)
+            {
+                let kind = if cancelled {
+                    TagWriteOutcomeKind::Deferred("Cancelled before write".into())
+                } else if let Err(ref error) = result {
+                    TagWriteOutcomeKind::Failed(error.clone())
+                } else {
+                    TagWriteOutcomeKind::Deferred("Did not finish".into())
+                };
+                slot.insert(TagWriteFileOutcome {
                     file: target.file,
                     title: target.title.clone(),
-                    kind: TagWriteOutcomeKind::Failed(msg),
+                    kind,
                     backup: None,
                 });
-                retry_targets.push(target.clone());
+                retry_targets.push((*target).clone());
             }
         }
     }
 
     on_progress("", total, total);
+    let outcomes = targets
+        .iter()
+        .filter_map(|t| outcomes_by_file.remove(&t.file))
+        .collect();
     TagWriteReport {
         scan,
         outcomes,
         retry_targets,
+        previous_jobs: new_jobs,
+    }
+}
+
+struct ReplayGainLedger<'a, F> {
+    storage: &'a Storage,
+    job: JobId,
+    targets: &'a HashMap<MediaFileId, &'a TagWriteTarget>,
+    outcomes: &'a mut HashMap<MediaFileId, TagWriteFileOutcome>,
+    retry_targets: &'a mut Vec<TagWriteTarget>,
+    done: &'a mut usize,
+    total: usize,
+    on_progress: &'a mut F,
+}
+
+impl<F: FnMut(&str, usize, usize)> Ledger for ReplayGainLedger<'_, F> {
+    fn target(&mut self, file: MediaFileId, state: &TargetState) -> Result<(), String> {
+        self.storage
+            .record_tag_target(self.job, file, to_storage_state(state))
+            .map_err(|e| e.to_string())?;
+
+        let Some(&target) = self.targets.get(&file) else {
+            return Ok(());
+        };
+        if matches!(state, TargetState::Replacing { .. }) {
+            (self.on_progress)(&target.title, *self.done, self.total);
+            return Ok(());
+        }
+
+        let (kind, backup) = match state {
+            TargetState::Written { signature, backup } => {
+                if let (Some(old_digest), Some(path)) = (target.old_full_digest, &target.path) {
+                    let sampled = parabolica_library::index::sampled_digest(path, signature).ok();
+                    let _ = self.storage.retarget_verified_tag_write(
+                        file,
+                        old_digest,
+                        signature.clone(),
+                        sampled,
+                    );
+                }
+                (TagWriteOutcomeKind::Written, Some(backup.clone()))
+            }
+            TargetState::Unchanged => (TagWriteOutcomeKind::Unchanged, None),
+            TargetState::Changed => (TagWriteOutcomeKind::ChangedSinceReview, None),
+            TargetState::Deferred { reason } => {
+                self.retry_targets.push((*target).clone());
+                (TagWriteOutcomeKind::Deferred(reason.clone()), None)
+            }
+            TargetState::Failed { reason } => {
+                self.retry_targets.push((*target).clone());
+                (TagWriteOutcomeKind::Failed(reason.clone()), None)
+            }
+            TargetState::Pending | TargetState::Replacing { .. } | TargetState::Restored { .. } => {
+                return Ok(());
+            }
+        };
+
+        self.outcomes.insert(
+            file,
+            TagWriteFileOutcome {
+                file,
+                title: target.title.clone(),
+                kind,
+                backup,
+            },
+        );
+        *self.done += 1;
+        (self.on_progress)(&target.title, *self.done, self.total);
+        Ok(())
+    }
+
+    fn sidecar(&mut self, _: usize, _: &SidecarState) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn to_storage_state(state: &TargetState) -> TagTargetState {
+    match state {
+        TargetState::Pending => TagTargetState::Pending,
+        TargetState::Replacing { backup, expected } => TagTargetState::Replacing {
+            backup: backup.clone(),
+            expected: expected.clone(),
+        },
+        TargetState::Written { signature, backup } => TagTargetState::Written {
+            signature: signature.clone(),
+            backup: backup.clone(),
+        },
+        TargetState::Unchanged => TagTargetState::Unchanged,
+        TargetState::Changed => TagTargetState::Changed,
+        TargetState::Deferred { reason } => TagTargetState::Deferred {
+            reason: reason.clone(),
+        },
+        TargetState::Failed { reason } => TagTargetState::Failed {
+            reason: reason.clone(),
+        },
+        TargetState::Restored { signature } => TagTargetState::Restored {
+            signature: signature.clone(),
+        },
     }
 }
 
 fn skipped(
     file: MediaFileId,
+    album: Option<ReleaseId>,
     title: String,
     path: Option<PathBuf>,
     reason: String,
 ) -> TagWriteTarget {
     TagWriteTarget {
         file,
+        album,
         title,
         path,
         current: None,
@@ -631,19 +751,21 @@ mod tests {
     }
 
     #[test]
-    fn explicit_flac_tag_write_round_trips_preserves_audio_and_retargets_app_library() {
+    fn explicit_flac_tag_write_round_trips_persists_ledger_and_retargets_app_library() {
         let (dir, storage, scan_id, paths) = setup_scanned_album();
         let pcm_before: Vec<Vec<f64>> = paths.iter().map(|p| decode_all(p)).collect();
         let preview = review(&storage, scan_id).unwrap();
         assert_eq!(preview.writable_count(), 2);
         assert!(preview.include_album);
+        let album = preview.targets[0].album.unwrap();
 
         let in_use = Mutex::new(Some(paths[0].clone()));
         let report = execute(
             &storage,
             &preview.targets,
             scan_id,
-            &dir.path().join("backups"),
+            &HashMap::new(),
+            &dir.path().join("tag-backups"),
             &in_use,
             &CancelToken::new(),
             |_, _, _| {},
@@ -652,19 +774,41 @@ mod tests {
         assert_eq!(report.deferred_count(), 1);
         assert!(report.has_unfinished());
 
+        // Verify the shared tag-write ledger persisted the first job and its outcomes.
+        let history = storage.tag_writes(album).unwrap();
+        assert_eq!(history.len(), 1);
+        let first_job = history[0].id;
+        assert!(
+            history[0].targets.iter().any(
+                |(_, s)| matches!(s, TagTargetState::Written { backup, .. } if backup.exists())
+            )
+        );
+        assert!(
+            history[0]
+                .targets
+                .iter()
+                .any(|(_, s)| matches!(s, TagTargetState::Deferred { .. }))
+        );
+
         // Stop playback on the deferred file and retry unfinished targets.
         *in_use.lock().unwrap() = None;
         let retry = execute(
             &storage,
             &report.retry_targets,
             scan_id,
-            &dir.path().join("backups"),
+            &report.previous_jobs,
+            &dir.path().join("tag-backups"),
             &in_use,
             &CancelToken::new(),
             |_, _, _| {},
         );
         assert_eq!(retry.written_count(), 1);
         assert!(!retry.has_unfinished());
+
+        // Retry created a linked job referencing `first_job`.
+        let history = storage.tag_writes(album).unwrap();
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().any(|r| r.retry_of == Some(first_job)));
 
         // Decoded PCM is bit-identical and conventional REPLAYGAIN_* Vorbis comments are present.
         for (path, before) in paths.iter().zip(pcm_before.iter()) {
@@ -682,7 +826,7 @@ mod tests {
             assert!(parsed.album_peak.is_some());
         }
 
-        // App library analysis stayed valid and matches current file fingerprints!
+        // App library analysis stayed valid and matches current file fingerprints.
         for candidate in storage.scan_candidates().unwrap() {
             let published = storage.published_analysis(candidate.file).unwrap().unwrap();
             assert!(!published.stale);
@@ -712,7 +856,8 @@ mod tests {
             &storage,
             &preview.targets,
             scan_id,
-            &dir.path().join("backups"),
+            &HashMap::new(),
+            &dir.path().join("tag-backups"),
             &in_use,
             &CancelToken::new(),
             |_, _, _| {},

@@ -229,7 +229,12 @@ impl VerificationCache {
             Err(error) => {
                 let reason = format!("Can't read saved analysis: {error}");
                 return Ok((
-                    GainSourceInput::Unavailable { reason, peak: None },
+                    GainSourceInput::Unavailable {
+                        reason,
+                        track_peak: None,
+                        album_peak: None,
+                        peak_provenance: None,
+                    },
                     AppSourceSummary::NotScanned,
                 ));
             }
@@ -503,7 +508,26 @@ fn run_job(
         };
         immediate_gains.insert(*entry_id, resolved);
 
-        for offset in 1..job.entries.len() {
+        let mut start_offset = 1;
+        if job.settings.mode != ReplayGainMode::Off && job.entries.len() > 1 {
+            let next_index = (current_index + 1) % job.entries.len();
+            let (next_id, next_source) = &job.entries[next_index];
+            let next_resolved = match resolve_one(
+                storage,
+                cache,
+                next_source,
+                job.settings,
+                job.context,
+                cancel,
+            ) {
+                Ok(gain) => gain,
+                Err(Cancelled) => return,
+            };
+            immediate_gains.insert(*next_id, next_resolved);
+            start_offset = 2;
+        }
+
+        for offset in start_offset..job.entries.len() {
             remaining_indices.push((current_index + offset) % job.entries.len());
         }
     }
@@ -684,10 +708,9 @@ fn file_tag_summary_to_input(summary: FileTagSummary) -> GainSourceInput {
             } else {
                 GainSourceInput::Unavailable {
                     reason,
-                    peak: tags
-                        .track_peak
-                        .or(tags.album_peak)
-                        .map(|p| (p, PeakProvenance::FileTag)),
+                    track_peak: tags.track_peak,
+                    album_peak: tags.album_peak,
+                    peak_provenance: Some(PeakProvenance::FileTag),
                 }
             }
         }

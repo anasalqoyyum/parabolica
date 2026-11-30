@@ -9,7 +9,7 @@ use parabolica_storage::{
     Storage,
     replaygain::{ReviewedGroup, ScanCandidate, ScanMode, ScanRecord, ScanState},
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -21,6 +21,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use super::tags::{self, TagWritePreview, TagWriteReport, TagWriteTarget};
+use parabolica_domain::ids::ReleaseId;
 
 #[derive(Debug, Clone, Default)]
 pub struct Status {
@@ -54,7 +55,7 @@ pub enum Command {
     Save(JobId),
     ReviewTagWrite(JobId),
     WriteTags(Arc<TagWritePreview>),
-    RetryTagWrite(JobId, Vec<TagWriteTarget>),
+    RetryTagWrite(JobId, Vec<TagWriteTarget>, HashMap<ReleaseId, JobId>),
     Shutdown,
 }
 pub struct ScannerService {
@@ -72,7 +73,7 @@ impl ScannerService {
             .parent()
             .map(Path::to_owned)
             .unwrap_or_default()
-            .join("replaygain-tag-backups");
+            .join("tag-backups");
         let (sender, receiver) = mpsc::sync_channel(8);
         let status = Arc::new(Mutex::new(Status::default()));
         let shared = status.clone();
@@ -144,10 +145,12 @@ impl ScannerService {
                         });
                     }),
                     Command::WriteTags(preview) => {
+                        let empty_prev = HashMap::new();
                         let report = tags::execute(
                             &storage,
                             &preview.targets,
                             preview.scan,
+                            &empty_prev,
                             &backups_root,
                             &worker_in_use,
                             &token,
@@ -166,11 +169,12 @@ impl ScannerService {
                         });
                         Ok(())
                     }
-                    Command::RetryTagWrite(scan, targets) => {
+                    Command::RetryTagWrite(scan, targets, previous_jobs) => {
                         let report = tags::execute(
                             &storage,
                             &targets,
                             scan,
+                            &previous_jobs,
                             &backups_root,
                             &worker_in_use,
                             &token,

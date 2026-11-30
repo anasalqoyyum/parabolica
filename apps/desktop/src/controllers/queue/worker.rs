@@ -618,7 +618,23 @@ impl Worker {
                 if let Some(entry) = self.queue.current()
                     && !self.is_unavailable(entry)
                 {
-                    if self.view.replaygain_settings.mode == ReplayGainMode::Off {
+                    if let Some(paused) = self.pending_rg_start_paused {
+                        let (entries, repeat) = self.resolve_sequence_entries(entry)?;
+                        let sequence = PlaybackSequence::new(entries.clone(), repeat)
+                            .map_err(|error| StorageError::Conflict(error.to_string()))?
+                            .with_require_resolved_gains(
+                                self.view.replaygain_settings.mode != ReplayGainMode::Off,
+                            );
+                        self.submit_rg_job(
+                            entries,
+                            ResolveTarget::Start {
+                                paused,
+                                sequence,
+                                selected: entry,
+                            },
+                            true,
+                        );
+                    } else if self.view.replaygain_settings.mode == ReplayGainMode::Off {
                         self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, true);
                     } else if let Ok((entries, _)) = self.resolve_sequence_entries(entry) {
                         self.submit_rg_job(entries, ResolveTarget::PendingOnly, true);
@@ -711,7 +727,8 @@ impl Worker {
         let context = replaygain::playback_context(self.storage.as_ref(), &self.queue);
         self.view.replaygain_context = context;
         let sequence = PlaybackSequence::new(entries.clone(), repeat)
-            .map_err(|error| StorageError::Conflict(error.to_string()))?;
+            .map_err(|error| StorageError::Conflict(error.to_string()))?
+            .with_require_resolved_gains(self.view.replaygain_settings.mode != ReplayGainMode::Off);
         self.transport = if paused {
             TransportState::Paused
         } else {
@@ -789,6 +806,7 @@ impl Worker {
         }
         let sequence = PlaybackSequence::new(entries.clone(), repeat)
             .map_err(|error| StorageError::Conflict(error.to_string()))?
+            .with_require_resolved_gains(self.view.replaygain_settings.mode != ReplayGainMode::Off)
             .with_gains(gains);
         self.engine.update_sequence(sequence);
         self.fence(true);

@@ -416,6 +416,10 @@ impl Controller {
             }
             Command::UpdateReplayGain(gains) => {
                 if let Some(sequence) = &mut self.sequence {
+                    let require = gains.values().any(|g| {
+                        g.effective_mode != parabolica_domain::gain::EffectiveGainMode::Off
+                    });
+                    sequence.set_require_resolved_gains(require);
                     sequence.set_gains(gains.clone());
                 }
                 if let Some(current) = &mut self.current {
@@ -1077,7 +1081,7 @@ impl Controller {
         let processing = ProcessingState {
             gain: replaygain.as_ref().map_or(AppliedGain::UNITY, |rg| rg.gain),
             volume: self.volume,
-            optional_dsp: false,
+            optional_dsp: replaygain.as_ref().is_some_and(|rg| rg.true_peak_limiter),
         };
         let signal_path = route
             .as_ref()

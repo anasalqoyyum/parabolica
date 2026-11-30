@@ -1100,3 +1100,147 @@ fn explicit_live_replaygain_change_updates_snapshot_and_ramps_audio() {
         "abrupt jump {max_step} detected during live gain change"
     );
 }
+
+#[test]
+fn true_peak_limiter_at_unity_gain_reports_processing_and_unresolved_next_waits_for_gain() {
+    use crate::dsp::replaygain::{GainSourceInput, resolve};
+    use parabolica_domain::gain::{
+        AnalysisSource, Decibels, GainMeasurement, LinearPeak, PeakMethod, PeakProtection,
+        PeakProvenance, PlaybackContext, ReplayGainMode, ReplayGainSettings,
+    };
+    use std::collections::HashMap;
+
+    let write_const_wav = |path: &Path, sample: i16, frames: usize| {
+        let mut data = Vec::with_capacity(frames * 4);
+        for _ in 0..frames {
+            data.extend_from_slice(&sample.to_le_bytes());
+            data.extend_from_slice(&sample.to_le_bytes());
+        }
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        std::fs::write(path, wav).unwrap();
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let track1 = dir.path().join("t1.wav");
+    let track2 = dir.path().join("t2.wav");
+    let frames = 2_400; // 50 ms at 48 kHz
+    // 13_107 / 32_768 ~= 0.4, 26_214 / 32_768 ~= 0.8
+    write_const_wav(&track1, 13_107, frames);
+    write_const_wav(&track2, 26_214, frames);
+
+    let entry1 = QueueEntryId::generate();
+    let entry2 = QueueEntryId::generate();
+
+    // Track 1 has 0.0 dB applied gain with TruePeak limiter active -> Processing must report active.
+    let rg1 = resolve(
+        ReplayGainSettings {
+            mode: ReplayGainMode::Track,
+            source: AnalysisSource::AppLibrary,
+            preamp_with_rg: Decibels::ZERO,
+            preamp_without_rg: Decibels::ZERO,
+            peak_protection: PeakProtection::TruePeak,
+            ceiling_dbfs: Decibels::ZERO,
+        },
+        PlaybackContext::Mixed,
+        GainSourceInput::Available {
+            track: Some(GainMeasurement {
+                gain: Decibels::ZERO,
+                peak: LinearPeak::new(0.4),
+                peak_method: PeakMethod::TruePeak,
+            }),
+            album: None,
+            track_peak_only: None,
+            album_peak_only: None,
+            peak_provenance: PeakProvenance::TruePeak,
+        },
+    );
+    assert_eq!(rg1.gain.applied, Decibels::ZERO);
+    assert!(rg1.true_peak_limiter);
+
+    // Track 2 has -12.0412 dB (0.25x => 0.8 becomes 0.2), NOT populated yet when playback starts!
+    let rg2 = resolve(
+        ReplayGainSettings {
+            mode: ReplayGainMode::Track,
+            source: AnalysisSource::AppLibrary,
+            preamp_with_rg: Decibels::ZERO,
+            preamp_without_rg: Decibels::ZERO,
+            peak_protection: PeakProtection::PreventClipping,
+            ceiling_dbfs: Decibels::ZERO,
+        },
+        PlaybackContext::Mixed,
+        GainSourceInput::Available {
+            track: Some(GainMeasurement {
+                gain: Decibels::new(-12.0412).unwrap(),
+                peak: LinearPeak::new(0.8),
+                peak_method: PeakMethod::Sample,
+            }),
+            album: None,
+            track_peak_only: None,
+            album_peak_only: None,
+            peak_provenance: PeakProvenance::Sample,
+        },
+    );
+
+    let mut initial_gains = HashMap::new();
+    initial_gains.insert(entry1, rg1);
+    let sequence = PlaybackSequence::new(
+        vec![
+            (
+                entry1,
+                ResolvedSource::local_file(MediaFileId::generate(), track1),
+            ),
+            (
+                entry2,
+                ResolvedSource::local_file(MediaFileId::generate(), track2),
+            ),
+        ],
+        RepeatMode::Off,
+    )
+    .unwrap()
+    .with_require_resolved_gains(true)
+    .with_gains(initial_gains);
+
+    let mut harness = Harness::new(48_000);
+    harness
+        .engine
+        .start_sequence(sequence, entry1, Duration::ZERO, false)
+        .unwrap();
+    let playing = harness.wait_transport(TransportState::Playing);
+    assert!(
+        playing
+            .playback
+            .signal_path
+            .as_ref()
+            .unwrap()
+            .app_changes_samples(),
+        "True-peak limiter must mark signal-path processing active even at 0 dB gain"
+    );
+
+    // Wait briefly so track 1 hits EOF while entry2's gain is still unresolved.
+    std::thread::sleep(Duration::from_millis(80));
+    let mut pending = HashMap::new();
+    pending.insert(entry2, rg2);
+    harness.engine.update_pending_replaygain(pending);
+
+    let ended = harness.wait_transport(TransportState::Stopped);
+    let captured = harness.capture.epoch(ended.playback.generation.get());
+    assert_eq!(captured.len(), frames * 2 * 2);
+    // Track 1 stayed at 0.4, track 2 received -12.04 dB (0.8 * 0.25 = 0.2), never unity 0.8!
+    let t1_mid = captured[frames];
+    let t2_mid = captured[frames * 2 + frames];
+    assert!((t1_mid - 0.4).abs() < 1e-3, "t1_mid={t1_mid}");
+    assert!((t2_mid - 0.2).abs() < 1e-3, "t2_mid={t2_mid}");
+}
