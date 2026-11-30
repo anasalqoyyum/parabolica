@@ -459,9 +459,8 @@ fn render_current_status(
         section = section.child(warning(
             "rg-status-clipping-risk",
             format!(
-                "Clipping risk: requested gain {:+.2} dB pushes the peak above {:.1} dBFS while peak protection is Off.",
+                "Clipping risk: requested gain {:+.2} dB pushes the peak above 0 dBFS while peak protection is Off.",
                 rg.gain.requested.get(),
-                rg.ceiling_dbfs.get(),
             ),
             cx,
         ));

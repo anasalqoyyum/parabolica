@@ -128,8 +128,10 @@ pub fn resolve(
     };
 
     let requested_db = base_gain_db + f64::from(preamp.get());
+    // With protection Off the ceiling control is inactive, so clipping means exceeding full scale.
+    let bound_ceiling = if protected { ceiling } else { 0.0 };
     let (applied_db, peak_missing, clipping_risk) =
-        apply_peak_bound(requested_db, peak, ceiling, protected);
+        apply_peak_bound(requested_db, peak, bound_ceiling, protected);
 
     let requested = Decibels::new(requested_db as f32).unwrap_or(Decibels::ZERO);
     let applied = Decibels::new(applied_db as f32).unwrap_or(Decibels::ZERO);
@@ -153,6 +155,7 @@ pub fn resolve(
 }
 
 /// Compute `(applied_db, peak_missing, clipping_risk)` for `requested_db` and optional `peak`.
+/// Clipping risk is reported only when protection is off and the gain exceeds the bound.
 fn apply_peak_bound(
     requested_db: f64,
     peak: Option<LinearPeak>,
@@ -168,37 +171,32 @@ fn apply_peak_bound(
             if !p.is_finite() || p < 0.0 {
                 // Treat invalid peaks defensively as absent.
                 let safe_cap = ceiling_dbfs.min(0.0);
-                let risk = requested_db > safe_cap;
-                let applied = if protected {
-                    requested_db.min(safe_cap)
+                if protected {
+                    (requested_db.min(safe_cap), true, false)
                 } else {
-                    requested_db
-                };
-                (applied, true, risk)
+                    (requested_db, true, requested_db > safe_cap)
+                }
             } else if p == 0.0 {
                 // Silence has zero amplitude; any finite gain stays at zero.
                 (requested_db, false, false)
             } else {
                 let bound_db = ceiling_dbfs - 20.0 * p.log10();
-                let risk = requested_db > bound_db;
-                let applied = if protected {
-                    requested_db.min(bound_db)
+                if protected {
+                    (requested_db.min(bound_db), false, false)
                 } else {
-                    requested_db
-                };
-                (applied, false, risk)
+                    (requested_db, false, requested_db > bound_db)
+                }
             }
         }
         None => {
             // Absent peak: 0 dB or attenuation never boosts into an unknown peak; positive boost
             // cannot be verified against clipping, so protection caps it conservatively.
-            let risk = requested_db > 0.0;
-            let applied = if protected && risk {
-                ceiling_dbfs.min(0.0)
+            let unverified = requested_db > 0.0;
+            if protected && unverified {
+                (ceiling_dbfs.min(0.0), true, false)
             } else {
-                requested_db
-            };
-            (applied, risk, risk)
+                (requested_db, unverified, unverified)
+            }
         }
     }
 }
@@ -428,6 +426,7 @@ mod tests {
         assert!((q.gain.requested.get() - 6.0).abs() < 1e-4);
         assert!((q.gain.applied.get() - 1.9382).abs() < 1e-3);
         assert!((0.8 * q.linear_gain() - 1.0).abs() < 1e-5);
+        assert!(!q.clipping_risk);
     }
 
     #[test]
@@ -491,6 +490,7 @@ mod tests {
             },
         );
         assert!(missing_peak.peak_missing);
+        assert!(!missing_peak.clipping_risk);
         assert!(missing_peak.gain.limited_by_protection());
         assert!((missing_peak.gain.applied.get() + 1.0).abs() < 1e-4);
 
@@ -524,6 +524,24 @@ mod tests {
         assert!((risky.gain.applied.get() - 5.0).abs() < 1e-4);
         assert!(!risky.gain.limited_by_protection());
         assert!(risky.clipping_risk);
+
+        // Without protection the inactive ceiling does not lower the clipping bound: +0.5 dB on a
+        // 0.9 peak stays below full scale although it exceeds the configured -1 dBFS ceiling.
+        let below_full_scale = resolve(
+            ReplayGainSettings {
+                preamp_with_rg: Decibels::ZERO,
+                ..unprotected
+            },
+            PlaybackContext::Mixed,
+            GainSourceInput::Available {
+                track: Some(measurement(0.5, Some(0.9), PeakMethod::Sample)),
+                album: None,
+                track_peak_only: None,
+                album_peak_only: None,
+                peak_provenance: PeakProvenance::Sample,
+            },
+        );
+        assert!(!below_full_scale.clipping_risk);
     }
 
     #[test]
