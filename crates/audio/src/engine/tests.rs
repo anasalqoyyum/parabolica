@@ -1244,3 +1244,92 @@ fn true_peak_limiter_at_unity_gain_reports_processing_and_unresolved_next_waits_
     assert!((t1_mid - 0.4).abs() < 1e-3, "t1_mid={t1_mid}");
     assert!((t2_mid - 0.2).abs() < 1e-3, "t2_mid={t2_mid}");
 }
+
+#[test]
+fn replaygain_update_while_paused_stream_is_priming_applies_on_resume() {
+    use crate::dsp::replaygain::{GainSourceInput, resolve};
+    use parabolica_domain::gain::{
+        AnalysisSource, Decibels, GainMeasurement, LinearPeak, PeakMethod, PeakProtection,
+        PeakProvenance, PlaybackContext, ReplayGainMode, ReplayGainSettings,
+    };
+    use std::collections::HashMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("paused.wav");
+    let frames = 4_800;
+    let mut data = Vec::with_capacity(frames * 4);
+    for _ in 0..frames {
+        data.extend_from_slice(&16_384i16.to_le_bytes());
+        data.extend_from_slice(&16_384i16.to_le_bytes());
+    }
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    wav.extend_from_slice(&data);
+    std::fs::write(&path, wav).unwrap();
+
+    let entry = QueueEntryId::generate();
+    let sequence = PlaybackSequence::new(
+        vec![(
+            entry,
+            ResolvedSource::local_file(MediaFileId::generate(), path),
+        )],
+        RepeatMode::Off,
+    )
+    .unwrap();
+
+    let mut harness = Harness::new(48_000);
+    // Start paused and immediately send a ReplayGain update before waiting for Primed.
+    harness
+        .engine
+        .start_sequence(sequence, entry, Duration::ZERO, true)
+        .unwrap();
+    let rg = resolve(
+        ReplayGainSettings {
+            mode: ReplayGainMode::Track,
+            source: AnalysisSource::AppLibrary,
+            preamp_with_rg: Decibels::ZERO,
+            preamp_without_rg: Decibels::ZERO,
+            peak_protection: PeakProtection::PreventClipping,
+            ceiling_dbfs: Decibels::ZERO,
+        },
+        PlaybackContext::Mixed,
+        GainSourceInput::Available {
+            track: Some(GainMeasurement {
+                gain: Decibels::new(-6.0206).unwrap(),
+                peak: LinearPeak::new(0.5),
+                peak_method: PeakMethod::Sample,
+            }),
+            album: None,
+            track_peak_only: None,
+            album_peak_only: None,
+            peak_provenance: PeakProvenance::Sample,
+        },
+    );
+    let mut gains = HashMap::new();
+    gains.insert(entry, rg);
+    harness.engine.update_replaygain(gains);
+    harness.engine.resume();
+
+    let _playing = harness.wait_transport(TransportState::Playing);
+    let ended = harness.wait_transport(TransportState::Stopped);
+    let captured = harness.capture.epoch(ended.playback.generation.get());
+    assert_eq!(captured.len(), frames * 2);
+    // All samples must reflect -6.02 dB (0.5 * 0.5 = 0.25), not unity 0.5.
+    assert!((captured[0] - 0.25).abs() < 1e-3, "start={}", captured[0]);
+    assert!(
+        (captured[captured.len() - 2] - 0.25).abs() < 1e-3,
+        "end={}",
+        captured[captured.len() - 2]
+    );
+}

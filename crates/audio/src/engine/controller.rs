@@ -433,19 +433,15 @@ impl Controller {
                             apply_to_current: true,
                         });
                         self.publish();
-                    } else if self.current.as_ref().is_some_and(|current| current.primed) {
-                        if let Some(sequence) = self.sequence.clone()
-                            && let Some(current) = &self.current
-                            && let Ok(index) = sequence.index(current.entry)
-                        {
-                            let position =
-                                self.position().map_or(current.requested_position, |stamp| {
-                                    frames_to_duration(stamp.frame, stamp.rate)
-                                });
-                            self.load_sequence(sequence, index, position, true, false);
-                        } else {
-                            self.publish();
-                        }
+                    } else if let Some(sequence) = self.sequence.clone()
+                        && let Some(current) = &self.current
+                        && let Ok(index) = sequence.index(current.entry)
+                    {
+                        let position =
+                            self.position().map_or(current.requested_position, |stamp| {
+                                frames_to_duration(stamp.frame, stamp.rate)
+                            });
+                        self.load_sequence(sequence, index, position, true, false);
                     } else {
                         self.publish();
                     }

@@ -755,6 +755,12 @@ impl Worker {
             self.fence(false);
             self.submit_rg_job(Vec::new(), ResolveTarget::ComparisonOnly, false);
         } else {
+            // Stop and invalidate any previous engine sequence immediately so its boundary or
+            // snapshot events cannot supersede this pending start while ReplayGain verifies files.
+            self.generation_floor = self.generation.map_or(1, |generation| generation.get() + 1);
+            self.pending_end = false;
+            self.stamp = None;
+            self.engine.stop();
             self.pending_rg_start_paused = Some(paused);
             self.submit_rg_job(
                 entries,
@@ -1223,6 +1229,7 @@ impl Worker {
             EngineEvent::Snapshot(snapshot) => self.engine_snapshot(&snapshot.state),
             EngineEvent::Position(stamp)
                 if self.awaiting_engine.is_none()
+                    && self.pending_rg_start_paused.is_none()
                     && self.engine_current == self.queue.current()
                     && self.queue.current().is_some() =>
             {
@@ -1234,7 +1241,9 @@ impl Worker {
                 from,
                 to,
                 ..
-            } if generation.get() >= self.generation_floor => {
+            } if self.pending_rg_start_paused.is_none()
+                && generation.get() >= self.generation_floor =>
+            {
                 if let Some(to) = to {
                     if self.queue.entries().iter().any(|entry| entry.id == *to) {
                         if from.is_some() {
@@ -1252,7 +1261,8 @@ impl Worker {
             }
             EngineEvent::SourceFormatChanged {
                 generation, entry, ..
-            } if generation.get() >= self.generation_floor
+            } if self.pending_rg_start_paused.is_none()
+                && generation.get() >= self.generation_floor
                 && self.queue.current() != Some(*entry)
                 && self
                     .queue
@@ -1272,7 +1282,10 @@ impl Worker {
 
     fn engine_snapshot(&mut self, snapshot: &EngineSnapshot) {
         let generation = snapshot.playback.generation;
-        if self.awaiting_engine.is_some() || generation.get() < self.generation_floor {
+        if self.awaiting_engine.is_some()
+            || self.pending_rg_start_paused.is_some()
+            || generation.get() < self.generation_floor
+        {
             return;
         }
         if self.generation.is_some_and(|current| generation < current) {
