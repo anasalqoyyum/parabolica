@@ -1,6 +1,6 @@
 # YouTube Music playback access and issue #15 plan
 
-Checked 2026-11-07 against current first-party documentation. This is a route decision and an implementation plan for [issue #15](https://github.com/anasalqoyyum/parabolica/issues/15), not proof of authenticated playback. No account, cookie or token was used. The public Linux player result is recorded below.
+Checked 2026-11-07 against current first-party documentation; updated 2026-11-30 with the Windows results. This is the route decision and implementation record for [issue #15](https://github.com/anasalqoyyum/parabolica/issues/15). The public Linux and Windows player results, the owner's interactive account check (Gate B) and the app integration (steps 3 and 4) are recorded below. No cookie, token or account identifier is stored in the repository.
 
 ## Recommendation
 
@@ -38,7 +38,7 @@ Premium documentation describes background play in YouTube's mobile apps. It doe
 
 The Linux probe under `tests/provider-live/youtube` serves a local page to visible Chrome, loads the official IFrame API and checks real player events and position. It uses a temporary browser profile and stores no cookies, responses or account data. Run it with `pnpm --dir tests/provider-live/youtube probe`; its deterministic checks use `pnpm --dir tests/provider-live/youtube test`.
 
-After this route passes, build a minimal Windows host using Microsoft's `windows-webview` crate. It supports hosting WebView2 in a caller-supplied parent `HWND`, which is the seam a later GPUI integration needs. Keep the spike outside the production audio engine. [M]
+After this route passes, build a minimal Windows host that embeds WebView2 in a caller-supplied parent `HWND`, which is the seam a later GPUI integration needs. Keep the spike outside the production audio engine. The host uses `webview2-com` 0.39.1 rather than Microsoft's `windows-webview` 0.100 [M]: `webview2-com` links the static WebView2 loader, so no `WebView2Loader.dll` ships with the app, it builds on the workspace's `windows` 0.62, and it exposes `BrowserProcessExited`, which safe profile cleanup needs.
 
 The host must:
 
@@ -57,6 +57,24 @@ The structured probe passed on Linux x64 with Google Chrome 156.0.8078.79. Again
 
 This is real playback through the visible browser, not a fixture or catalog query. Player state does not independently establish audible output. No signed-in account, Premium entitlement, account persistence, background behavior, native PCM, output-device control or Windows WebView2 behavior was tested. #15 and its downstream issues remain open.
 
+### Windows WebView2 result
+
+Gate A passed on Windows 11 Pro 10.0.26300 x64 with WebView2 Runtime 158.0.4370.33. `cargo run -p parabolica-youtube --example webview2_probe -- gate-a` plays `M7lc1UVf-VE` in a visible 1040×640 window with a disposable profile. Three consecutive runs gave the same result. The redacted summary is [webview2-gate-a-windows.json](../implementation/evidence/youtube/webview2-gate-a-windows.json).
+
+- Identity: the host serves the player page from `https://parabolica.desktop`, the app's AppUserModelID `Parabolica.Desktop` in lowercase. WebView2 sent `Referer: https://parabolica.desktop/` with every embed request, and the player reported no errors (no 150, 152 or 153). Neither the page nor the host sets the header.
+- Playback: `PLAYING` 0.55 s after the load command. The position advanced from 0.02 s to 5.73 s over 6.0 s of wall time.
+- Seek and pause: seeking to 30 s landed at exactly 30.0 s. Pause held the position for 3.1 s of wall time; resume continued from 36.05 s to 36.32 s.
+- Audible output: WASAPI session peak meters on the default render endpoint (DAC (FiiO Q series)), limited to the host's WebView2 processes. Peaks reached 0.652 (all 30 samples non-zero) while playing, 0.000 in all 20 samples while paused, and 0.642 after resume. The video's quiet intro peaked at 0.006. No Windows audio setting was changed.
+- Recovery: the probe killed its own WebView2 processes. Killing the player frame's renderer reported `PlayerFrameExited`, killing the page renderer reported `PageExited`, and both reloaded and resumed playback within 0.75 s. Killing the browser process reported `BrowserExited`; the host waited for the exit event, recreated the WebView on the same profile and resumed within 1.4 s. A fourth failure inside the policy window ended the session with `RecoveryExhausted(PageExited)`, and later commands return that error.
+- Cleanup: after close, the host waited for `BrowserProcessExited` and deleted the disposable profile. None of the host's processes remained.
+- Missing runtime: pointing `WEBVIEW2_BROWSER_EXECUTABLE_FOLDER` at an empty folder made both the version check and host creation return `RuntimeUnavailable`.
+
+The browser blocks unmuted playback that a script starts without a click inside the page, and the native play button is outside the page. The player environment therefore runs with `--autoplay-policy=no-user-gesture-required` while the player stays visible. WebView2 158 crashed when the probe read per-process frame information from `GetProcessExtendedInfos`, so the host lists processes with `GetProcessInfos` only.
+
+A disposable-profile check of the full-page route loaded `https://music.youtube.com/` signed out. Invoking its Sign in link reached Google's identifier page, `accounts.google.com/v3/signin/identifier`, with "Sign in to continue to YouTube Music". Nothing was entered. Google may still reject the embedded browser after the identifier step, so that remains part of Gate B.
+
+The host lives in `transport::webview2` and the typed page protocol in `transport::protocol`. `playback::ProviderPlaybackSession` is the contract for #17: load, cue, play, pause, seek and stop, plus generation-tagged events and a terminal error. That file is under #17's path and needs #17's agreement before merge.
+
 ### 2. Prove the required account behavior
 
 With the owner present for interactive authorization, test a known entitled Music item. Start the item through the provider's own play control if autoplay is restricted. Do not request credentials in chat and do not save protocol bodies containing cookies, authorization headers, signed URLs or account identifiers.
@@ -73,6 +91,17 @@ Gate B must establish:
 
 If the IFrame player cannot establish the required Music account behavior, repeat this gate with a visible full YouTube Music page. Compare both results. Select the smaller route that passes. If neither passes, stop with #15 blocked and leave #16/#17 unstarted. Do not quietly substitute public YouTube playback, a browser launch or a fake transport.
 
+### Gate B result
+
+The owner ran the interactive probe on Windows 11 with WebView2 Runtime 158.0.4370.45 and their own account, on the profile `%LOCALAPPDATA%\Parabolica\WebView2\youtube-music`. The redacted summary is in [webview2-app-windows.json](../implementation/evidence/youtube/webview2-app-windows.json).
+
+- Sign-in: the full YouTube Music page reached Google's sign-in (`accounts.google.com/v3/signin/*`) and identity check (`myaccount.google.com/verification/selfie/precollection`) and signed in. Google did not reject the embedded browser. The session persisted in the profile.
+- Navigation bug: right after sign-in, Google redirected four times to `accounts.google.co.id/accounts/SetSID` to set the session on the user's country domain, and the host blocked each hop. The allowlist now admits the `accounts` host of every domain in Google's published list of its domains, and nothing else on those domains.
+- Full page: reopening it was signed in at once; a track played (audio at 5.5 s), paused and the next track played.
+- IFrame player: reopening the player page on the same profile played `gdgNkorrJRk` (153 s) with `Referer: https://parabolica.desktop/`, reported audio at 4.4 s and closed cleanly.
+
+Both routes pass for the owner's account. The IFrame player is the smaller route, with typed commands and no page scripting, so it is the selected playback route. The full page is used only for sign-in and the session check. Not established: whether the IFrame player applies Premium (no ads) for this account. The page's account identifier on a signed-in profile was confirmed later in the owner's `parabolica.exe` check.
+
 ### 3. Fit the proven session into the account lifecycle
 
 The current #14 `AuthFlow` returns a token-like `Secret` that `Account` saves through `CredentialStore`. A pure WebView2 session instead stores cookies in its browser profile. Credential Manager must not contain a second copy of those cookies.
@@ -87,6 +116,15 @@ Make one coordinated change to the provider contracts and account registration:
 
 This is preferable to exporting WebView cookies into the existing token store. Cookie export would enlarge the credential boundary and bypass the browser's own storage protections.
 
+#### Implemented
+
+- Contracts: `SessionKind` distinguishes `Credential` from `BrowserProfile`. A provider implements `auth::profile::ProfileSession` (`inspect`, `sign_in`, `clear`) and registers it with `Account::with_profile`. The store keeps `StoredCredential::reference`, the account with an empty secret. `AccountStatus` gains `checking` and `reachability` (`Online`, `Offline`, `Restricted`), set from the session check and from `report`.
+- Restore inspects the live session: a signed-in profile is `Connected` (and its reference saved if missing), a signed-out profile with a saved reference is `Expired`, a profile signed in to another account than the saved one is `Expired` with `WrongAccount`, and an unreachable service keeps the saved account with its reachability. "Check again" repeats the check.
+- Sign-in opens a visible window on `music.youtube.com` in the app's profile. The user signs in on Google's pages. The window closes when the page reports a signed-in account, and closing it or Cancel ends the attempt. A reconnect that signs in to a different account clears the profile and is rejected.
+- The session check runs one fixed script after a top-level load of `music.youtube.com`. It reads `ytcfg`'s `LOGGED_IN` and `DATASYNC_ID` and nothing else. The app keeps only `ytm-` plus 128 bits of a SHA-256 digest of the identifier, and shows the account as "Google account" because the page exposes no name without reading its account menu. A consent or sign-in interstitial counts as signed out. Load failures map to `Offline`, and HTTP 403, 429 and 451 to `Restricted`.
+- Disconnect removes the reference, then closes the player, calls `ClearBrowsingDataAll`, reloads YouTube Music and requires it to report signed out, waits for `BrowserProcessExited` and deletes the profile folder. Only then does the account emit `SignedOut`. If the reload cannot run because the service is offline, the folder deletion must succeed instead. Google's server-side session is not revoked; it no longer exists on this PC.
+- All WebView2 work runs on one STA thread (`transport::browser`) with its own windows and message loop, one WebView at a time, so GPUI's thread never pumps WebView2 messages. A session check, sign-in or disconnect closes the player first. The profile is `<app data>\WebView2\youtube-music`, derived from `LOCALAPPDATA`.
+
 ### 4. Expose a narrow contract to #16 and #17
 
 After gates A and B pass, publish the provider support matrix from observed behavior:
@@ -100,11 +138,38 @@ Give #17 a `ProviderPlaybackSession` interface with cue/play/pause/seek/stop, th
 
 Give #16 a separate catalog transport interface only after choosing whether it uses the same visible browser session or a separately approved API. Do not infer that a working player authorizes arbitrary background Innertube calls.
 
-## Evidence still required from the owner
+#### Implemented
 
-One interactive Windows session with the owner's entitled YouTube Music account and a known playable item. No password, cookie, token or exported browser profile should enter the conversation or repository. Save redacted state-transition logs and screenshots without account details or signed URLs.
+`playback::support()` is the observed matrix:
 
-No account step is needed to implement the public-player spike and its deterministic command, origin-validation and bounded-failure tests. Account-free work cannot complete #15. Browser-process recovery belongs to the Windows WebView2 host; this Linux harness does not claim to test it.
+| Capability | Declared | Basis |
+| --- | --- | --- |
+| `Playback`, `Seek` | `Public` | Gate A (no account) and Gate B (signed-in profile); a signed-in profile plays as that account |
+| `AppOwnedPcm`, `Gapless` | No | The browser decodes and outputs the audio; native ReplayGain, output device, Exclusive and ASIO do not apply |
+| `BackgroundPlayback` | No | The player must stay displayed |
+| `QualityInspection` | No | The IFrame API exposes no audio codec, bitrate, sample rate or channel count |
+| Search, library, playlists, likes, radio, lyrics | No | #16, #18 and #29 |
+
+`playback::route` is `ProviderManaged` with an empty `DeliveryFormat`, so the signal path marks decode and output as managed by YouTube Music. The app shows the output as "Managed by YouTube Music/browser" and the sample format as Unavailable.
+
+`transport::browser::RemotePlaybackSession` implements `ProviderPlaybackSession` for #17. It adds `SessionEvent::Closed`, sent when the user closes the player window, the profile is needed for sign-in, a check or disconnect, or a load replaces a player that stopped. `Closed` carries the closed player's last generation, and a replacement player continues after it, so `RemotePlaybackSession` drops a replaced player's late events instead of unloading the new item. It exposes no cookie, URL, script or navigation.
+
+The entry point in `parabolica.exe` is Settings › Sources & output › YouTube Music › Play from YouTube Music. It accepts a video ID or a YouTube or YouTube Music watch link and opens the official player in its own window ("YouTube Music player - Parabolica", 720×470 at 96 DPI, at least 320×300). Play, Pause/Resume, a seek slider, Stop and Close player drive it. #7's engine, queue and output are not involved. #17 replaces this entry point with queue integration.
+
+Visibility: minimizing the player window pauses playback and restoring does not resume it, following YouTube's rule against playback from a player that is not displayed. Play, Resume and seek in Parabolica restore a minimized player window before they reach the player, and fail if it stays minimized. The app never hides a playing WebView. Navigating elsewhere in Parabolica leaves the player window open and playing, because it is still displayed. Closing the window or quitting the app stops playback.
+
+The Windows app check is in [webview2-app-windows.json](../implementation/evidence/youtube/webview2-app-windows.json): with a disposable `LOCALAPPDATA`, UI Automation drove Connect and Cancel, playback, pause, seek, minimize and disconnect, and WASAPI session peaks of the app's WebView2 processes read 0.305 while playing, 0.678 after seeking and 0.0 while paused or minimized.
+
+### Owner's signed-in app check
+
+On 2026-11-30 the owner ran `parabolica.exe` on the profile signed in during Gate B (`%LOCALAPPDATA%\Parabolica\WebView2\youtube-music`) and confirmed four checks. The redacted record is under `ownerLiveCheck` in [webview2-app-windows.json](../implementation/evidence/youtube/webview2-app-windows.json). No account detail, cookie, token or signed URL was recorded.
+
+1. Restore: at startup, Settings › Sources & output showed "Google account · Connected". The session check read `DATASYNC_ID` from the live signed-in page.
+2. Playback: under Play from YouTube Music, an entitled YouTube Music track played, and Pause, Resume and Seek worked.
+3. Disconnect: the card changed to "Not connected" and the profile folder was deleted.
+4. Reconnect: Connect opened the sign-in window. Signing in passed the regional `accounts.google.co.id/accounts/SetSID` hops, the window closed on its own and the card returned to "Connected".
+
+These checks were confirmed by the owner, not driven through UI Automation. The Session expired state was shown only in the disposable UIA check above, using a disposable reference and a signed-out profile. Premium (no ads) in the IFrame player remains unverified.
 
 ## Sources
 

@@ -1,26 +1,32 @@
 //! Provider accounts: restoring saved sign-ins, connecting, reconnecting and disconnecting.
 //!
 //! Each service is a contracts [`Account`] backed by the OS credential store. A provider enables
-//! sign-in by passing its `AuthFlow` to its `Account` in [`init`]; until then the card can show
-//! and remove a saved sign-in but not create one. Controllers that hold a provider session get
-//! the account through [`account`], subscribe to its lifecycle events and make requests through
-//! its request scopes. Account work runs off the UI thread. One task per account awaits its
-//! status changes, whoever made them, and applies them in snapshot order.
+//! sign-in by passing its `AuthFlow` or browser-profile session to its `Account` in [`init`];
+//! until then the card can show and remove a saved sign-in but not create one. YouTube Music's
+//! session lives in Parabolica's own WebView2 profile under the app data folder, and its card
+//! also plays a chosen item in the visible YouTube player ([`youtube`]). Controllers that hold a
+//! provider session get the account through [`account`], subscribe to its lifecycle events and
+//! make requests through its request scopes. Account work runs off the UI thread. One task per
+//! account awaits its status changes, whoever made them, and applies them in snapshot order.
 
 mod page;
 pub mod scrobbling;
 #[cfg(test)]
 mod tests;
+mod youtube;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::{App, Global};
 use parabolica_domain::control::{SnapshotGate, SnapshotVersion, Versioned};
 use parabolica_platform::credentials::{OsCredentialStore, SystemBrowser};
-use parabolica_provider_contracts::account::{Account, AccountStatus};
+use parabolica_provider_contracts::account::{Account, AccountStatus, SessionKind};
 use parabolica_provider_contracts::auth::Browser;
 use parabolica_provider_contracts::credentials::CredentialStore;
 use parabolica_provider_contracts::service::ServiceId;
+use parabolica_youtube::auth::YouTubeMusicProfile;
+use parabolica_youtube::transport::browser::{YouTubeMusicBrowser, profile_path};
 
 pub use page::AccountsSettings;
 
@@ -44,15 +50,26 @@ struct Entry {
 #[derive(Debug, Clone)]
 struct AccountView {
     status: AccountStatus,
+    session_kind: SessionKind,
     can_sign_in: bool,
     connecting: bool,
     disconnecting: bool,
 }
 
 /// Registers the app's accounts and restores their saved sign-ins in the background.
-pub fn init(cx: &mut App) {
+/// `app_data` is the per-user app data folder; YouTube Music keeps its WebView2 profile there.
+/// Without one, YouTube Music can only show and remove a saved sign-in.
+pub fn init(app_data: Option<&Path>, cx: &mut App) {
     let store: Arc<dyn CredentialStore> = Arc::new(OsCredentialStore::new());
-    let youtube_music = Account::new(ServiceId::YOUTUBE_MUSIC, store, None);
+    let youtube_music = match app_data {
+        Some(app_data) => {
+            let (browser, player) = YouTubeMusicBrowser::start(profile_path(app_data));
+            let profile = Arc::new(YouTubeMusicProfile::new(browser.clone()));
+            youtube::init(browser, player, cx);
+            Account::with_profile(ServiceId::YOUTUBE_MUSIC, store, profile)
+        }
+        None => Account::new(ServiceId::YOUTUBE_MUSIC, store, None),
+    };
     init_with(vec![Arc::new(youtube_music)], Arc::new(SystemBrowser), cx);
 }
 
@@ -113,6 +130,7 @@ fn views(cx: &App) -> Vec<AccountView> {
         .iter()
         .map(|entry| AccountView {
             status: entry.status.clone(),
+            session_kind: entry.account.session_kind(),
             can_sign_in: entry.account.can_sign_in(),
             connecting: entry.connecting,
             disconnecting: entry.disconnecting,
@@ -175,6 +193,15 @@ pub fn connect(service: ServiceId, cx: &mut App) {
     .detach();
 }
 
+/// Inspects a browser-profile session again, for example after the service was offline.
+pub fn check(service: ServiceId, cx: &mut App) {
+    if let Some(account) = account(service, cx) {
+        run(account, cx, |account| {
+            account.restore();
+        });
+    }
+}
+
 pub fn cancel_sign_in(service: ServiceId, cx: &mut App) {
     if let Some(account) = account(service, cx) {
         run(account, cx, |account| {
@@ -183,7 +210,8 @@ pub fn cancel_sign_in(service: ServiceId, cx: &mut App) {
     }
 }
 
-/// Removes the saved sign-in, stops the provider session and revokes it at the service.
+/// Removes the saved sign-in, stops the provider session and revokes it at the service. A
+/// browser-profile account also clears its profile before it reports signed out.
 pub fn disconnect(service: ServiceId, cx: &mut App) {
     let Some(entry) = entry_mut(service, cx) else {
         return;

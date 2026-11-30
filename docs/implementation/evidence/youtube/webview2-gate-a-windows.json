@@ -1,0 +1,138 @@
+{
+  "schemaVersion": 1,
+  "command": "cargo run -p parabolica-youtube --example webview2_probe -- gate-a --out <file>",
+  "source": {
+    "base": "6977fa5",
+    "change": "uncommitted issue #15 WebView2 host on feat/issue-15-webview2-host"
+  },
+  "environment": {
+    "platform": "Windows 11 Pro 10.0.26300 x64 (MSVC)",
+    "webview2Runtime": "158.0.4370.33",
+    "defaultRenderEndpoint": "DAC (FiiO Q series)"
+  },
+  "route": "Official YouTube IFrame Player API in a visible WebView2 child window, page served from the app-ID origin",
+  "identity": {
+    "pageOrigin": "https://parabolica.desktop",
+    "refererSeenOnEmbedRequests": [
+      "https://parabolica.desktop/"
+    ],
+    "embedRequestsWithoutReferer": 0,
+    "playerErrors": []
+  },
+  "testItem": {
+    "videoId": "M7lc1UVf-VE"
+  },
+  "playback": {
+    "loadToPlayingMs": 812,
+    "advance": {
+      "wallSeconds": 6.004,
+      "fromSeconds": 0.018,
+      "toSeconds": 5.737
+    },
+    "seek": {
+      "targetSeconds": 30.0,
+      "landedSeconds": 30.0,
+      "reportedAfterMs": 20,
+      "positionThreeSecondsLater": 32.73
+    },
+    "pause": {
+      "pausedAtSeconds": 36.052,
+      "pausedWallSeconds": 3.087,
+      "resumedAtSeconds": 36.323,
+      "positionTwoSecondsAfterResume": 38.08
+    },
+    "stoppedState": "Unstarted"
+  },
+  "audibleOutput": {
+    "method": "IAudioMeterInformation peak of WASAPI sessions on the default render endpoint owned by this host's WebView2 processes, sampled every 100 ms",
+    "introQuietSection": {
+      "samples": 10,
+      "maxPeak": 0.0059,
+      "meanPeak": 0.001,
+      "nonzeroSamples": 10
+    },
+    "playingAfterSeek": {
+      "samples": 30,
+      "maxPeak": 0.652,
+      "meanPeak": 0.4677,
+      "nonzeroSamples": 30
+    },
+    "paused": {
+      "samples": 20,
+      "maxPeak": 0.0,
+      "meanPeak": 0.0,
+      "nonzeroSamples": 0
+    },
+    "resumed": {
+      "samples": 10,
+      "maxPeak": 0.6417,
+      "meanPeak": 0.4524,
+      "nonzeroSamples": 10
+    },
+    "afterBrowserRecreate": {
+      "samples": 10,
+      "maxPeak": 0.6346,
+      "meanPeak": 0.5658,
+      "nonzeroSamples": 10
+    }
+  },
+  "recovery": [
+    {
+      "killed": "PlayerFrame",
+      "reportedFailure": "PlayerFrameExited",
+      "positionBefore": 39.338,
+      "resumedAt": 39.362,
+      "recoveredMs": 740,
+      "newBrowserProcess": false
+    },
+    {
+      "killed": "PageRenderer",
+      "reportedFailure": "PageExited",
+      "positionBefore": 41.071,
+      "resumedAt": 41.091,
+      "recoveredMs": 708,
+      "newBrowserProcess": false
+    },
+    {
+      "killed": "Browser",
+      "reportedFailure": "BrowserExited",
+      "positionBefore": 42.846,
+      "resumedAt": 43.107,
+      "recoveredMs": 1382,
+      "newBrowserProcess": true
+    }
+  ],
+  "boundedRecovery": {
+    "policy": "3 recoveries per 300 s in the probe; default 3 per 60 s",
+    "fourthFailure": "RecoveryExhausted(PageExited)",
+    "commandAfterTerminal": "Err(Terminal(RecoveryExhausted(PageExited)))"
+  },
+  "cleanup": {
+    "close": "ok",
+    "disposableProfileExistsAfterClose": false,
+    "hostProcessesAliveAfterClose": 0
+  },
+  "missingRuntime": {
+    "command": "webview2_probe missing-runtime",
+    "method": "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER set to an empty folder for the probe process",
+    "runtimeVersion": "Err(RuntimeUnavailable)",
+    "hostCreate": "RuntimeUnavailable"
+  },
+  "gateBPreflight": {
+    "command": "webview2_probe interactive --content music --disposable --seconds 75",
+    "accountUsed": false,
+    "observed": [
+      "https://music.youtube.com/ loaded signed out",
+      "UI Automation invoked the page's 'Sign in' link",
+      "Top-level navigation reached https://accounts.google.com/v3/signin/identifier showing 'Sign in to continue to YouTube Music' with the Email or phone field",
+      "Nothing was entered; the window closed and the disposable profile was deleted"
+    ],
+    "notEstablished": "Google can still reject embedded browsers after the identifier step; only the owner's interactive sign-in can show that."
+  },
+  "repeatRuns": "Three consecutive full gate-a runs passed with the same states, seek landing and meter pattern.",
+  "limitations": [
+    "Public embeddable item only; no signed-in YouTube Music account.",
+    "Autoplay of the command-started item relies on --autoplay-policy=no-user-gesture-required for the player environment.",
+    "WebView2 158 crashes when frame details are read from GetProcessExtendedInfos, so the probe picks renderers by working set and confirms them by the ProcessFailed kind."
+  ]
+}

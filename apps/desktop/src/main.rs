@@ -17,8 +17,11 @@ fn main() {
         controllers::os_events::Launch::Primary(instance) => instance,
         controllers::os_events::Launch::Forwarded => return,
     };
-    let storage = match database_path() {
-        Some(path) => Storage::open(path).map_err(|error| error.to_string()),
+    let app_data = app_data_dir();
+    let storage = match &app_data {
+        Some(folder) => {
+            Storage::open(folder.join("parabolica.db")).map_err(|error| error.to_string())
+        }
         None => Err("no folder for app data was found".to_owned()),
     };
     let (storage, storage_error) = match storage {
@@ -40,7 +43,7 @@ fn main() {
         ui::library::init(storage.clone(), cx);
         controllers::os_events::init(instance, share_track_details, storage.clone(), cx);
         ui::appearance::init(saved_appearance, storage, cx);
-        ui::accounts::init(cx);
+        ui::accounts::init(app_data.as_deref(), cx);
 
         let options = WindowOptions {
             titlebar: Some(TitlebarOptions {
@@ -60,9 +63,10 @@ fn main() {
     });
 }
 
-/// `parabolica.db` in the per-user app data folder: `%LOCALAPPDATA%\Parabolica` on Windows,
-/// `~/Library/Application Support/Parabolica` on macOS and `$XDG_DATA_HOME/parabolica` on Linux.
-fn database_path() -> Option<PathBuf> {
+/// The per-user app data folder that holds `parabolica.db` and the YouTube Music WebView2
+/// profile: `%LOCALAPPDATA%\Parabolica` on Windows, `~/Library/Application Support/Parabolica` on
+/// macOS and `$XDG_DATA_HOME/parabolica` on Linux.
+fn app_data_dir() -> Option<PathBuf> {
     let env_dir = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -77,5 +81,5 @@ fn database_path() -> Option<PathBuf> {
             .or_else(|| env_dir("HOME").map(|home| home.join(".local/share")))?
             .join("parabolica")
     };
-    Some(folder.join("parabolica.db"))
+    Some(folder)
 }
