@@ -1,12 +1,14 @@
 //! Browser sign-in.
 //!
-//! Providers sign in through the user's default browser, never through a password field in the
-//! app. A provider implements [`AuthFlow`]; [`crate::account::Account`] runs it, rejects stale or
-//! mismatched results and saves the credential. [`BrowserAuthorization`] and
-//! [`loopback::LoopbackReceiver`] implement the state and PKCE checks of an OAuth-style browser
-//! redirect for flows that use one.
+//! Providers sign in through a browser, never through a password field in the app. A provider
+//! whose credential is a token implements [`AuthFlow`] over the user's default browser;
+//! [`crate::account::Account`] runs it, rejects stale or mismatched results and saves the
+//! credential. [`BrowserAuthorization`] and [`loopback::LoopbackReceiver`] implement the state and
+//! PKCE checks of an OAuth-style browser redirect for flows that use one. A provider whose session
+//! lives in an app-owned browser profile implements [`profile::ProfileSession`] instead.
 
 pub mod loopback;
+pub mod profile;
 
 use std::borrow::Cow;
 use std::fmt;

@@ -3,6 +3,7 @@
 use parabolica_domain::provider::UnavailableReason;
 use parabolica_provider_contracts::account::{AccountProblem, AccountStatus, Connection};
 use parabolica_provider_contracts::auth::{BrowserAuthorization, SignedIn};
+use parabolica_provider_contracts::capabilities::Reachability;
 use parabolica_provider_contracts::credentials::{CredentialError, StoredCredential};
 use parabolica_provider_contracts::error::{ProviderError, ProviderErrorKind};
 use parabolica_provider_contracts::secret::{Secret, redact_url};
@@ -88,6 +89,8 @@ fn errors_name_the_service_and_problem_without_values() {
             display_name: "Test account".to_owned(),
         }),
         signing_in: false,
+        checking: false,
+        reachability: Reachability::Online,
         problem: Some(AccountProblem::Revoke(errors[0].clone())),
     };
     assert!(!format!("{status:?}").contains("disposable"));

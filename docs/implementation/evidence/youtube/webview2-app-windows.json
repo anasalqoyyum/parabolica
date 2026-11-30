@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "source": {
+    "base": "6977fa5",
+    "change": "issue #15 Steps 3 and 4 on feat/issue-15-webview2-host"
+  },
+  "environment": {
+    "platform": "Windows 11 Pro 10.0.26300 x64 (MSVC)",
+    "webview2Runtime": "158.0.4370.45",
+    "defaultRenderEndpoint": "LG ULTRAGEAR (NVIDIA High Definition Audio)"
+  },
+  "gateB": {
+    "operator": "owner, interactive, own entitled account",
+    "command": "cargo run -p parabolica-youtube --example webview2_probe -- interactive --content music|player --profile %LOCALAPPDATA%\\Parabolica\\WebView2\\youtube-music",
+    "signIn": {
+      "result": "signed in on Google's pages in the visible WebView2 window; the session persisted in the profile",
+      "pagesSeen": [
+        "https://accounts.google.com/v3/signin/*",
+        "https://myaccount.google.com/verification/selfie/precollection"
+      ],
+      "navigationBlocked": [
+        "https://accounts.google.co.id/accounts/SetSID (4 times; fixed afterwards: Google's regional accounts hosts are now allowed)"
+      ]
+    },
+    "fullPage": {
+      "reopenedSignedIn": true,
+      "playingAudioTrueMs": 5527,
+      "pausedPlayingAudioFalseMs": 113019,
+      "nextTrackPlayingAudioTrueMs": 114560
+    },
+    "player": {
+      "videoId": "gdgNkorrJRk",
+      "page": "https://parabolica.desktop/player.html",
+      "referer": "https://parabolica.desktop/",
+      "state": "Playing",
+      "durationSeconds": 153.041,
+      "playingAudioTrueMs": 4418,
+      "closed": "Ok(())"
+    },
+    "notRecorded": [
+      "the account identifier the page reports (DATASYNC_ID); checked again in parabolica.exe",
+      "Premium entitlement or ad-free playback in the IFrame player"
+    ]
+  },
+  "browserThread": {
+    "command": "cargo run -p parabolica-youtube --example webview2_probe -- browser --profile <new empty folder>",
+    "inspectSignedOutProfile": "Ok(SignedOut)",
+    "inspectMs": 2140,
+    "player": {
+      "videoId": "M7lc1UVf-VE",
+      "loadToPlayingMs": 1509,
+      "pausedAtSeconds": 4.01,
+      "seekTargetSeconds": 30.0,
+      "resumedAtSeconds": 30.2
+    },
+    "clear": "Ok(()) in 3.7 s; ClearBrowsingDataAll, a fresh load reported signed out, the browser exited and the profile folder was deleted",
+    "inspectAfterClear": "Ok(SignedOut)"
+  },
+  "app": {
+    "binary": "target debug parabolica.exe",
+    "isolation": "LOCALAPPDATA set to a disposable folder, so the database and WebView2 profile were created under it",
+    "driver": "UI Automation (System.Windows.Automation), the tree Narrator reads",
+    "accountsCard": {
+      "startupCheck": "Not connected after the hidden, muted session check of the empty profile",
+      "connect": "enabled, opened 'Sign in to YouTube Music - Parabolica' on music.youtube.com; status 'Sign in in the YouTube Music window'; Cancel closed the window and returned to 'Not connected'",
+      "accessibleNames": [
+        "YouTube Music (group, heading)",
+        "Connect (button, Invoke)",
+        "Video ID or link (edit, Value)",
+        "Play, Resume/Pause, Stop, Close player (buttons)",
+        "YouTube seek (slider, RangeValue)",
+        "Output: Managed by YouTube Music/browser · Sample format: Unavailable (text)"
+      ]
+    },
+    "playback": {
+      "input": "https://music.youtube.com/watch?v=M7lc1UVf-VE",
+      "window": "'YouTube Music player - Parabolica', a separate visible top-level window",
+      "playingAfterClickSeconds": 1.7,
+      "pauseResumeSeekStop": "Pause -> Paused at 0:06; RangeValue 0.5 -> 11:11 while paused; Resume -> Playing from 11:12; Stop -> Ready (cued); Close player -> window closed, Not playing",
+      "minimize": "minimizing the player window paused it (Paused at 11:16); restoring did not resume; Resume played again",
+      "wasapiPeaks": {
+        "method": "IAudioMeterInformation of the default endpoint's sessions owned by the app's WebView2 processes, 25 samples every 100 ms (webview2_probe meter)",
+        "playing": { "maxPeak": 0.305, "nonzeroSamples": 25 },
+        "paused": { "maxPeak": 0.0, "nonzeroSamples": 0 },
+        "resumedAfterSeek": { "maxPeak": 0.678, "nonzeroSamples": 25 },
+        "minimized": { "maxPeak": 0.0, "nonzeroSamples": 0 }
+      }
+    },
+    "disconnect": {
+      "setup": "a disposable reference 'Parabolica/youtube-music' (user ytm-disposable-uia-check) was created only because no such entry existed, then the app restored it",
+      "restore": "ytm-disposable-uia-check · Session expired (the profile reported signed out), with Reconnect and Disconnect",
+      "result": "Disconnect while playing closed the player, cleared and verified the profile, deleted the profile folder (413 files before) and removed the reference; status Not connected",
+      "credentialAfter": "* NONE *"
+    },
+    "cleanup": {
+      "webview2ProcessesAfterExit": 0,
+      "parabolicaProcessesAfterExit": 0,
+      "ownerProfileUnchanged": "574 files, 64612305 bytes, newest write 2026-11-30T11:47:31 before and after",
+      "credentialManager": "the same 12 Parabolica* entries before and after; no Parabolica/youtube-music entry remains",
+      "windowsAudioSettings": "not changed; peaks were only read"
+    }
+  },
+  "ownerLiveCheck": {
+    "date": "2026-11-30",
+    "operator": "owner, interactive, own entitled account",
+    "binary": "target debug parabolica.exe",
+    "profile": "%LOCALAPPDATA%\\Parabolica\\WebView2\\youtube-music, signed in during Gate B",
+    "driver": "owner by hand; confirmed by the owner, not UI Automation",
+    "restore": "Settings > Sources & output showed 'Google account · Connected'; the session check read DATASYNC_ID from the live signed-in page",
+    "playback": "Play from YouTube Music played an entitled YouTube Music track; Pause, Resume and Seek worked",
+    "disconnect": "the card changed to 'Not connected' and the profile folder was deleted",
+    "reconnect": "Connect opened the sign-in window; sign-in passed the regional accounts.google.co.id/accounts/SetSID hops, the window closed on its own and the card returned to 'Connected'",
+    "notRecorded": [
+      "account identifier, name, email, cookies, tokens and signed media URLs",
+      "the track's video ID",
+      "Premium entitlement or ad-free playback in the IFrame player"
+    ]
+  }
+}

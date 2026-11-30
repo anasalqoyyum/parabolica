@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use parabolica_domain::provider::UnavailableReason;
 use parabolica_provider_contracts::account::{Account, Connection};
+use parabolica_provider_contracts::capabilities::Reachability;
 use parabolica_provider_contracts::credentials::{
     CredentialStore, MemoryCredentialStore, StoredCredential,
 };
-use parabolica_provider_contracts::error::ProviderError;
+use parabolica_provider_contracts::error::{ProviderError, ProviderErrorKind};
 use parabolica_provider_contracts::secret::Secret;
 use parabolica_provider_contracts::service::{AccountIdentity, ServiceId};
 
@@ -124,12 +125,18 @@ fn an_expiry_reported_by_an_old_session_does_not_expire_the_new_one() {
 fn only_session_ending_errors_expire_the_account() {
     let account = connected_account();
     let request = account.requests().begin();
+    let protocol = ProviderError::new(
+        SERVICE,
+        ProviderErrorKind::Protocol {
+            detail: "unexpected field".to_owned(),
+        },
+    );
+    assert_eq!(account.report(&request, &protocol), None);
+
     let offline = ProviderError::unavailable(SERVICE, UnavailableReason::Offline);
-    assert_eq!(account.report(&request, &offline), None);
-    assert!(matches!(
-        account.status().state.connection,
-        Connection::Connected(_)
-    ));
+    let status = account.report(&request, &offline).unwrap().state;
+    assert!(matches!(status.connection, Connection::Connected(_)));
+    assert_eq!(status.reachability, Reachability::Offline);
 }
 
 #[test]

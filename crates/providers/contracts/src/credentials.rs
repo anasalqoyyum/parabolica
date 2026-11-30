@@ -13,6 +13,17 @@ pub struct StoredCredential {
     pub secret: Secret,
 }
 
+impl StoredCredential {
+    /// The account reference of a browser-profile session, with an empty secret. The browser
+    /// profile holds the session; its cookies are never copied into the credential store.
+    pub fn reference(account: AccountIdentity) -> Self {
+        Self {
+            account,
+            secret: Secret::new(Vec::new()),
+        }
+    }
+}
+
 /// Credential store failures. Messages name the operation and OS error code, never a value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CredentialError {

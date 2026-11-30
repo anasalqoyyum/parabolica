@@ -34,6 +34,27 @@ pub enum Restriction {
     Blocked(String),
 }
 
+impl Reachability {
+    /// The reachability an unavailable-service error reports, if it is one.
+    pub fn from_reason(reason: &UnavailableReason) -> Option<Self> {
+        match reason {
+            UnavailableReason::Offline => Some(Self::Offline),
+            UnavailableReason::RegionRestricted => Some(Self::Restricted(Restriction::Region)),
+            UnavailableReason::RateLimited { retry_after } => {
+                Some(Self::Restricted(Restriction::RateLimited {
+                    retry_after: *retry_after,
+                }))
+            }
+            UnavailableReason::Blocked(reason) => {
+                Some(Self::Restricted(Restriction::Blocked(reason.clone())))
+            }
+            UnavailableReason::NotSupported
+            | UnavailableReason::SignedOut
+            | UnavailableReason::SessionExpired => None,
+        }
+    }
+}
+
 impl Restriction {
     fn reason(&self) -> UnavailableReason {
         match self {

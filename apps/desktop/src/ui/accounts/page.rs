@@ -6,30 +6,38 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{App, Hsla, Role, SharedString, TestSupportExt as _, Window, div, px};
-use parabolica_provider_contracts::account::{AccountProblem, Connection};
+use parabolica_provider_contracts::account::{AccountProblem, Connection, SessionKind};
 use parabolica_provider_contracts::auth::AuthorizationError;
+use parabolica_provider_contracts::capabilities::{Reachability, Restriction};
 use parabolica_provider_contracts::error::{ProviderError, ProviderErrorKind};
 use parabolica_provider_contracts::service::ServiceId;
 
 use super::AccountView;
+use super::youtube::{self, YouTubePanel};
 
 /// Account cards in Settings › Sources & output.
 #[derive(IntoElement)]
 pub struct AccountsSettings;
 
 impl RenderOnce for AccountsSettings {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        v_flex()
-            .id("accounts")
-            .gap_4()
-            .children(super::views(cx).into_iter().map(|view| card(view, cx)))
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let cards: Vec<_> = super::views(cx)
+            .into_iter()
+            .map(|view| card(view, window, cx))
+            .collect();
+        v_flex().id("accounts").gap_4().children(cards)
     }
 }
 
-fn card(view: AccountView, cx: &App) -> impl IntoElement {
+fn card(view: AccountView, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
     let service = view.status.service;
     let key = service.key();
     let id = |part: &str| SharedString::from(format!("account-{key}-{part}"));
+    let player = (service == ServiceId::YOUTUBE_MUSIC && youtube::is_available(cx)).then(|| {
+        window.use_keyed_state("youtube-player-panel", cx, |window, cx| {
+            YouTubePanel::new(window, cx)
+        })
+    });
     let theme = cx.theme();
     let (icon, state, color) = state(&view, cx);
     let account_name = view
@@ -39,7 +47,24 @@ fn card(view: AccountView, cx: &App) -> impl IntoElement {
         .map(|account| account.display_name.clone());
     let summary: SharedString = match &account_name {
         Some(name) => format!("{name} · {state}").into(),
-        None => state.into(),
+        None => state.clone(),
+    };
+    let profile = view.session_kind == SessionKind::BrowserProfile;
+    let hint = if !view.can_sign_in && !view.status.signing_in {
+        Some("Sign-in is not available in this build.")
+    } else if profile
+        && view.status.connection == Connection::SignedOut
+        && !view.status.signing_in
+        && !view.status.checking
+    {
+        Some("Connect opens Google's sign-in page in a separate window.")
+    } else {
+        None
+    };
+    let hint_id = if view.can_sign_in {
+        id("sign-in-hint")
+    } else {
+        id("sign-in-unavailable")
     };
 
     v_flex()
@@ -87,50 +112,83 @@ fn card(view: AccountView, cx: &App) -> impl IntoElement {
                 })
                 .child(div().text_color(color).child(state)),
         )
-        .when(!view.can_sign_in && !view.status.signing_in, |this| {
-            const TEXT: &str = "Sign-in is not available in this build.";
+        .when_some(hint, |this, text| {
             this.child(
                 div()
-                    .id(id("sign-in-unavailable"))
+                    .id(hint_id)
                     .test_support()
                     .role(Role::Label)
-                    .aria_value(TEXT)
+                    .aria_value(text)
                     .text_sm()
                     .text_color(theme.muted_foreground)
-                    .child(TEXT),
-            )
-        })
-        .when_some(view.status.problem.as_ref().map(problem), |this, text| {
-            this.child(
-                h_flex()
-                    .id(id("problem"))
-                    .test_support()
-                    .role(Role::Status)
-                    .aria_label(text.clone())
-                    .gap_2()
-                    .text_sm()
-                    .text_color(theme.warning)
-                    .child(Icon::new(IconName::TriangleAlert))
                     .child(text),
             )
         })
+        .when_some(
+            view.status
+                .problem
+                .as_ref()
+                .map(|problem| describe(problem, view.session_kind)),
+            |this, text| {
+                this.child(
+                    h_flex()
+                        .id(id("problem"))
+                        .test_support()
+                        .role(Role::Status)
+                        .aria_label(text.clone())
+                        .gap_2()
+                        .text_sm()
+                        .text_color(theme.warning)
+                        .child(Icon::new(IconName::TriangleAlert))
+                        .child(text),
+                )
+            },
+        )
+        .children(player)
 }
 
-fn state(view: &AccountView, cx: &App) -> (IconName, &'static str, Hsla) {
+fn state(view: &AccountView, cx: &App) -> (IconName, SharedString, Hsla) {
     let theme = cx.theme();
+    let profile = view.session_kind == SessionKind::BrowserProfile;
     if view.status.signing_in {
+        let text = if profile {
+            "Sign in in the YouTube Music window"
+        } else {
+            "Continue in your browser"
+        };
+        return (IconName::LoaderCircle, text.into(), theme.foreground);
+    }
+    if view.status.checking {
         return (
             IconName::LoaderCircle,
-            "Continue in your browser",
-            theme.foreground,
+            "Checking sign-in".into(),
+            theme.muted_foreground,
         );
     }
+    match &view.status.reachability {
+        Reachability::Online => {}
+        Reachability::Offline => {
+            return (IconName::TriangleAlert, "Offline".into(), theme.warning);
+        }
+        Reachability::Restricted(restriction) => {
+            let text = match restriction {
+                Restriction::Region => "Not available in this region".to_owned(),
+                Restriction::RateLimited { .. } => "Rate limited".to_owned(),
+                Restriction::Blocked(reason) => format!("Unavailable: {reason}"),
+            };
+            return (IconName::TriangleAlert, text.into(), theme.warning);
+        }
+    }
     match view.status.connection {
-        Connection::Connected(_) => (IconName::CircleCheck, "Connected", theme.success),
-        Connection::Expired(_) => (IconName::TriangleAlert, "Session expired", theme.warning),
+        Connection::Connected(_) => (IconName::CircleCheck, "Connected".into(), theme.success),
+        Connection::Expired(_) => (
+            IconName::TriangleAlert,
+            "Session expired".into(),
+            theme.warning,
+        ),
         Connection::SignedOut => (
             IconName::CircleUser,
-            "Not connected",
+            "Not connected".into(),
             theme.muted_foreground,
         ),
     }
@@ -149,37 +207,73 @@ fn actions(view: &AccountView) -> Vec<Button> {
                 .on_click(move |_, _, cx| super::cancel_sign_in(service, cx)),
         ];
     }
+    let busy = view.connecting || view.disconnecting || view.status.checking;
     let connect = |label: &'static str| {
         Button::new(id("connect"))
             .primary()
             .label(label)
             .loading(view.connecting)
-            .disabled(!view.can_sign_in || view.connecting || view.disconnecting)
+            .disabled(!view.can_sign_in || busy)
             .on_click(move |_, _, cx| super::connect(service, cx))
     };
     let disconnect = Button::new(id("disconnect"))
         .outline()
         .label("Disconnect")
         .loading(view.disconnecting)
-        .disabled(view.connecting || view.disconnecting)
+        .disabled(busy)
         .on_click(move |_, _, cx| super::disconnect(service, cx));
-    match view.status.connection {
+    let mut buttons = match view.status.connection {
         Connection::SignedOut => vec![connect("Connect")],
         Connection::Expired(_) => vec![connect("Reconnect"), disconnect],
         Connection::Connected(_) => vec![disconnect],
+    };
+    let unsure = view.status.reachability != Reachability::Online
+        || matches!(view.status.problem, Some(AccountProblem::Restore(_)));
+    if view.session_kind == SessionKind::BrowserProfile && unsure {
+        buttons.insert(
+            0,
+            Button::new(id("check"))
+                .ghost()
+                .label("Check again")
+                .loading(view.status.checking)
+                .disabled(busy)
+                .on_click(move |_, _, cx| super::check(service, cx)),
+        );
     }
+    buttons
 }
 
-fn problem(problem: &AccountProblem) -> SharedString {
+fn describe(problem: &AccountProblem, kind: SessionKind) -> SharedString {
     match problem {
+        AccountProblem::Restore(error) if kind == SessionKind::BrowserProfile => format!(
+            "The {} session could not be checked: {}.",
+            error.service, error.kind
+        ),
         AccountProblem::Restore(error) => {
             format!("The saved sign-in could not be read: {}.", error.kind)
+        }
+        AccountProblem::Remember(error) => format!(
+            "Connected. The account reference could not be saved, so a reconnect cannot confirm \
+             the account: {}.",
+            error.kind
+        ),
+        AccountProblem::SignIn(ProviderError {
+            kind: ProviderErrorKind::Authorization(AuthorizationError::WrongAccount),
+            ..
+        }) if kind == SessionKind::BrowserProfile => {
+            "Sign-in used a different account, so it was signed out. Disconnect first to switch \
+             accounts."
+                .to_owned()
         }
         AccountProblem::SignIn(ProviderError {
             kind: ProviderErrorKind::Authorization(AuthorizationError::WrongAccount),
             ..
         }) => "Sign-in used a different account. Disconnect first to switch accounts.".to_owned(),
         AccountProblem::SignIn(error) => format!("Sign-in failed: {}.", error.kind),
+        AccountProblem::Remove(error) if kind == SessionKind::BrowserProfile => format!(
+            "Still connected. The {} profile could not be cleared: {}.",
+            error.service, error.kind
+        ),
         AccountProblem::Remove(error) => format!(
             "Still connected. The saved sign-in could not be removed: {}.",
             error.kind
