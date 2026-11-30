@@ -205,12 +205,19 @@ struct CachedTagVerification {
 struct VerificationCache {
     app: HashMap<MediaFileId, CachedAppVerification>,
     tags: HashMap<MediaFileId, CachedTagVerification>,
+    invalidations: u64,
 }
 
 impl VerificationCache {
     fn clear(&mut self) {
         self.app.clear();
         self.tags.clear();
+    }
+
+    fn invalidate_group(&mut self, storage: &Storage, file: MediaFileId, scan: JobId) {
+        let _ = storage.invalidate_replaygain_for_file(file);
+        self.app.retain(|_, cached| cached.scan != scan);
+        self.invalidations = self.invalidations.wrapping_add(1);
     }
 
     fn load_app(
@@ -253,6 +260,9 @@ impl VerificationCache {
         let stat = match read_file_stat(path) {
             Ok(stat) => stat,
             Err(error) => {
+                if error.kind() == io::ErrorKind::NotFound {
+                    self.invalidate_group(storage, file, published.scan);
+                }
                 return Ok((
                     GainSourceInput::Stale {
                         reason: format!("File could not be verified: {error}"),
@@ -288,6 +298,9 @@ impl VerificationCache {
                 return Err(Cancelled);
             }
             Err(error) => {
+                if error.kind() == io::ErrorKind::NotFound {
+                    self.invalidate_group(storage, file, published.scan);
+                }
                 return Ok((
                     GainSourceInput::Stale {
                         reason: format!("File could not be verified: {error}"),
@@ -299,61 +312,61 @@ impl VerificationCache {
             }
         };
 
-        let (input, summary) = if current.size_bytes != published.track.signature.size_bytes
+        if current.size_bytes != published.track.signature.size_bytes
             || current.modified_unix_nanos != published.track.signature.modified_unix_nanos
             || current.content_digest != published.track.signature.content_digest
         {
-            (
+            self.invalidate_group(storage, file, published.scan);
+            return Ok((
                 GainSourceInput::Stale {
                     reason: "File changed since scan; rescan in ReplayGain".into(),
                 },
                 AppSourceSummary::Stale {
                     reason: "File changed since scan".into(),
                 },
-            )
-        } else {
-            let method = published.track.analysis.peak_method;
-            let peak_provenance = PeakProvenance::from(method);
-            let track_peak = LinearPeak::new(published.track.analysis.peak as f32);
-            let track_gain = published
-                .track
-                .analysis
-                .gain_db()
-                .and_then(|db| Decibels::new(db as f32));
-            let track = track_gain.map(|gain| GainMeasurement {
-                gain,
-                peak: track_peak,
-                peak_method: method,
-            });
-            let album_peak = published
-                .album_peak
-                .and_then(|peak| LinearPeak::new(peak as f32));
-            let album_gain = published
-                .album_gain_db
-                .and_then(|db| Decibels::new(db as f32));
-            let album = album_gain.map(|gain| GainMeasurement {
-                gain,
-                peak: album_peak,
-                peak_method: method,
-            });
-            let input = GainSourceInput::Available {
-                track,
-                album,
-                track_peak_only: track.is_none().then_some(track_peak).flatten(),
-                album_peak_only: album.is_none().then_some(album_peak).flatten(),
-                peak_provenance,
-            };
-            let summary = AppSourceSummary::Valid {
-                peak_method: method,
-                tags: ReplayGainTags {
-                    track_gain,
-                    track_peak,
-                    album_gain,
-                    album_peak,
-                    invalid: Vec::new(),
-                },
-            };
-            (input, summary)
+            ));
+        }
+
+        let method = published.track.analysis.peak_method;
+        let peak_provenance = PeakProvenance::from(method);
+        let track_peak = LinearPeak::new(published.track.analysis.peak as f32);
+        let track_gain = published
+            .track
+            .analysis
+            .gain_db()
+            .and_then(|db| Decibels::new(db as f32));
+        let track = track_gain.map(|gain| GainMeasurement {
+            gain,
+            peak: track_peak,
+            peak_method: method,
+        });
+        let album_peak = published
+            .album_peak
+            .and_then(|peak| LinearPeak::new(peak as f32));
+        let album_gain = published
+            .album_gain_db
+            .and_then(|db| Decibels::new(db as f32));
+        let album = album_gain.map(|gain| GainMeasurement {
+            gain,
+            peak: album_peak,
+            peak_method: method,
+        });
+        let input = GainSourceInput::Available {
+            track,
+            album,
+            track_peak_only: track.is_none().then_some(track_peak).flatten(),
+            album_peak_only: album.is_none().then_some(album_peak).flatten(),
+            peak_provenance,
+        };
+        let summary = AppSourceSummary::Valid {
+            peak_method: method,
+            tags: ReplayGainTags {
+                track_gain,
+                track_peak,
+                album_gain,
+                album_peak,
+                invalid: Vec::new(),
+            },
         };
 
         self.app.insert(
@@ -497,6 +510,8 @@ fn run_job(
         .unwrap_or(0);
 
     let mut immediate_gains = HashMap::new();
+    let mut resolved_indices: Vec<usize> = Vec::with_capacity(job.entries.len());
+    let mut resolved_map: HashMap<QueueEntryId, ResolvedReplayGain> = HashMap::new();
     let mut remaining_indices = Vec::with_capacity(job.entries.len());
 
     if !job.entries.is_empty() {
@@ -506,12 +521,15 @@ fn run_job(
             Ok(gain) => gain,
             Err(Cancelled) => return,
         };
-        immediate_gains.insert(*entry_id, resolved);
+        immediate_gains.insert(*entry_id, resolved.clone());
+        resolved_map.insert(*entry_id, resolved);
+        resolved_indices.push(current_index);
 
         let mut start_offset = 1;
         if job.settings.mode != ReplayGainMode::Off && job.entries.len() > 1 {
             let next_index = (current_index + 1) % job.entries.len();
             let (next_id, next_source) = &job.entries[next_index];
+            let before = cache.invalidations;
             let next_resolved = match resolve_one(
                 storage,
                 cache,
@@ -523,7 +541,26 @@ fn run_job(
                 Ok(gain) => gain,
                 Err(Cancelled) => return,
             };
-            immediate_gains.insert(*next_id, next_resolved);
+            immediate_gains.insert(*next_id, next_resolved.clone());
+            resolved_map.insert(*next_id, next_resolved);
+            resolved_indices.push(next_index);
+            if cache.invalidations != before {
+                // Re-resolve the current entry if the next entry invalidated their shared album group.
+                let (cur_id, cur_source) = &job.entries[current_index];
+                let refreshed = match resolve_one(
+                    storage,
+                    cache,
+                    cur_source,
+                    job.settings,
+                    job.context,
+                    cancel,
+                ) {
+                    Ok(gain) => gain,
+                    Err(Cancelled) => return,
+                };
+                immediate_gains.insert(*cur_id, refreshed.clone());
+                resolved_map.insert(*cur_id, refreshed);
+            }
             start_offset = 2;
         }
 
@@ -572,11 +609,29 @@ fn run_job(
             return;
         }
         let (entry_id, source) = &job.entries[index];
+        let before = cache.invalidations;
         let resolved = match resolve_one(storage, cache, source, settings, context, cancel) {
             Ok(gain) => gain,
             Err(Cancelled) => return,
         };
-        batch.insert(*entry_id, resolved);
+        batch.insert(*entry_id, resolved.clone());
+        resolved_map.insert(*entry_id, resolved);
+        if cache.invalidations != before {
+            // Propagate any newly invalidated album group to earlier resolved siblings.
+            for &earlier_index in &resolved_indices {
+                let (earlier_id, earlier_source) = &job.entries[earlier_index];
+                let refreshed =
+                    match resolve_one(storage, cache, earlier_source, settings, context, cancel) {
+                        Ok(gain) => gain,
+                        Err(Cancelled) => return,
+                    };
+                if resolved_map.get(earlier_id) != Some(&refreshed) {
+                    batch.insert(*earlier_id, refreshed.clone());
+                    resolved_map.insert(*earlier_id, refreshed);
+                }
+            }
+        }
+        resolved_indices.push(index);
         if pos == 0 || batch.len() >= BATCH_SIZE {
             let chunk = std::mem::take(&mut batch);
             if results

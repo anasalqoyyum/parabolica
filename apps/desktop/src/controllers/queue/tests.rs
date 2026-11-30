@@ -1083,7 +1083,8 @@ fn replaygain_auto_context_source_separation_and_live_updates_work_end_to_end() 
     });
     assert_eq!(rg_tags.effective_mode, EffectiveGainMode::Track);
 
-    // Switch back to AppLibrary -> external edit must report Stale (never silently use FileTags).
+    // Switch back to AppLibrary -> external edit must report Stale (never silently use FileTags)
+    // and propagate invalidation to the unchanged album sibling.
     service.set_replaygain(ReplayGainSettings {
         mode: ReplayGainMode::Track,
         source: AnalysisSource::AppLibrary,
@@ -1094,6 +1095,16 @@ fn replaygain_auto_context_source_separation_and_live_updates_work_end_to_end() 
             && matches!(rg.status, GainSourceStatus::Stale { .. })
     });
     assert_eq!(rg_stale.gain.applied, Decibels::ZERO);
+    for candidate in &candidates {
+        assert!(
+            storage
+                .published_analysis(candidate.file)
+                .unwrap()
+                .unwrap()
+                .stale,
+            "external change to one album contributor must invalidate the entire published group"
+        );
+    }
 
     // Album mode on a file with only track tags must report NotScanned (never substitute track gain).
     service.set_replaygain(ReplayGainSettings {
@@ -1107,6 +1118,29 @@ fn replaygain_auto_context_source_separation_and_live_updates_work_end_to_end() 
             && rg.status == GainSourceStatus::NotScanned
     });
     assert_eq!(rg_no_album.gain.applied, Decibels::ZERO);
+
+    // Selecting the unchanged sibling in Album + AppLibrary mode must also see Stale rather than
+    // applying the obsolete album measurement.
+    let sibling_entry = service
+        .snapshot()
+        .entries
+        .iter()
+        .find(|entry| entry.entry.id != service.snapshot().current.unwrap())
+        .unwrap()
+        .entry
+        .id;
+    service.set_replaygain(ReplayGainSettings {
+        mode: ReplayGainMode::Album,
+        source: AnalysisSource::AppLibrary,
+        ..auto_app
+    });
+    service.jump(sibling_entry);
+    let sibling_rg = wait_rg(&events, &|rg| {
+        rg.source == AnalysisSource::AppLibrary
+            && rg.effective_mode == EffectiveGainMode::Album
+            && matches!(rg.status, GainSourceStatus::Stale { .. })
+    });
+    assert_eq!(sibling_rg.gain.applied, Decibels::ZERO);
 }
 
 #[test]

@@ -389,6 +389,19 @@ impl Storage {
             Ok(())
         })
     }
+
+    /// Mark every ReplayGain group containing `file` as stale after an external change is detected
+    /// on disk so sibling album tracks cannot use obsolete album measurements.
+    pub fn invalidate_replaygain_for_file(&self, file: MediaFileId) -> Result<(), StorageError> {
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE rg_groups SET stale=1 WHERE (scan_id,ordinal) IN
+                 (SELECT scan_id,group_ordinal FROM rg_members WHERE file_id=?1)",
+                [file.to_bytes()],
+            )?;
+            Ok(())
+        })
+    }
     /// Publication is separate from checkpoints and refuses every incomplete or invalidated group.
     pub fn publish_scan(&self, scan: JobId) -> Result<(), StorageError> {
         self.write(move |tx| {

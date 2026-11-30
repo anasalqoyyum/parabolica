@@ -796,7 +796,7 @@ fn concurrent_jobs_on_same_file_serialize_and_reject_stale_second_write() {
                 !tags
                     .comments()
                     .iter()
-                    .any(|(k, _)| k == "REPLAYGAIN_TRACK_GAIN")
+                    .any(|(k, v)| k == "REPLAYGAIN_TRACK_GAIN" && v == "-5.00 dB")
             );
         }
         (TargetState::Changed, TargetState::Written { .. }) => {
